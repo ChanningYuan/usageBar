@@ -176,6 +176,27 @@ final class CodexLedgerDetailsTests: XCTestCase {
         XCTAssertEqual(detailAfter, 2_500)
     }
 
+    // MARK: - 侧栏改名
+
+    /// 侧栏改名只追加 `session_index.jsonl`、不动对话文件：文件没变、直接复用账本条目时，标题也要跟上。
+    func testSidebarRenameUpdatesTitleWithoutRereading() async throws {
+        try writeRollout(stamp: "2026-08-11T10-00-00", id: "aaaa", events: usageA)
+        let index = home.appendingPathComponent("session_index.jsonl")
+        try "{\"id\":\"aaaa\",\"thread_name\":\"旧名字\"}\n".write(to: index, atomically: true, encoding: .utf8)
+        let cache = FileMtimeCache()
+        try await refresh(cache)
+        let before = await cache.details(forProvider: "codex").map(\.title)
+        XCTAssertEqual(Set(before), ["旧名字"])
+
+        try "{\"id\":\"aaaa\",\"thread_name\":\"旧名字\"}\n{\"id\":\"aaaa\",\"thread_name\":\"新名字\"}\n"
+            .write(to: index, atomically: true, encoding: .utf8)
+        try await refresh(cache)
+        let after = await cache.details(forProvider: "codex").map(\.title)
+        let main = await mainTotal(cache)
+        XCTAssertEqual(Set(after), ["新名字"], "0.3.47 及以前：标题停在旧名字（「五个坑」第 2 个）")
+        XCTAssertEqual(main, 2_200, "只改标题，数不变")
+    }
+
     // MARK: - 从旧账本升级
 
     /// 0.3.47 的账本：主列表条目没有明细、另有一条整份合成明细。升级后重读补上明细，删掉旧的合成条目，不重复计。

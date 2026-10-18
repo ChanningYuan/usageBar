@@ -292,7 +292,7 @@ public struct CodexProvider: UsageProvider {
                     (entry, fileFinal) = computed
                 } else if let previous = await cache.entry(forPath: key + "#fork") {
                     // 原对话找不到（或这次读不了）：沿用上次按基线算好的数
-                    (entry, fileFinal) = (previous, Self.approximateFinal(previous))
+                    (entry, fileFinal) = (await retitled(previous, threadNames: threadNames), Self.approximateFinal(previous))
                 } else if let computed = await computeEntry(url: url, ledgerKey: key, baseline: .zero, fork: true,
                                                             threadNames: threadNames) {
                     // 从来没见过原对话：只能按全量算（保守起见，原对话之后出现会按基线重算回来）
@@ -304,12 +304,13 @@ public struct CodexProvider: UsageProvider {
                 // 非 fork 缓存命中（0.3.47 及以前写的条目没有明细 → 不算命中，重读一次补上）。
                 // baseline 恒 0 → 用 Σtoken / Σcached 近似历史最大累计
                 // （计数器重启过的文件会略大于真值——基线偏大只会让 fork 少算，是保守方向）。
-                (entry, fileFinal) = (hit, Self.approximateFinal(hit))
+                (entry, fileFinal) = (await retitled(hit, threadNames: threadNames), Self.approximateFinal(hit))
             } else if let computed = await computeEntry(url: url, ledgerKey: key, baseline: .zero, fork: false,
                                                         threadNames: threadNames) {
                 (entry, fileFinal) = computed
             } else if let previous = await cache.entry(forPath: key) {
-                (entry, fileFinal) = (previous, Self.approximateFinal(previous))   // 这次读不了：保留上次的数
+                (entry, fileFinal) = (await retitled(previous, threadNames: threadNames),
+                                      Self.approximateFinal(previous))   // 这次读不了：保留上次的数
             } else { continue }
 
             if let meta, !meta.ownId.isEmpty {
@@ -346,6 +347,22 @@ public struct CodexProvider: UsageProvider {
         await cache.removeEntry(forPath: fork ? ledgerKey : ledgerKey + "#fork")
         await cache.store(entry)
         return (entry, parsed.maxTotal)
+    }
+
+    /// 侧栏改名只追加 `~/.codex/session_index.jsonl`、不动对话文件（2026-09-17 本机 82 个对话 8 个改过名）：
+    /// 直接复用的账本条目标题会停在旧名字。每轮按侧栏现在的标题核对一遍，变了只改写标题，不重读文件。
+    private func retitled(_ entry: FileCacheEntry, threadNames: [String: String]) async -> FileCacheEntry {
+        var changed = false
+        let details = entry.details.map { d -> FileDetailRecord in
+            guard let name = threadNames[d.sessionId], name != d.title else { return d }
+            changed = true
+            return d.retitled(name)
+        }
+        guard changed else { return entry }
+        let updated = FileCacheEntry(filePath: entry.filePath, mtime: entry.mtime, size: entry.size,
+                                     records: entry.records, details: details)
+        await cache.store(updated)
+        return updated
     }
 
     /// 主列表的数 = 明细按日汇总（与 Claude Code 同一做法，两边永远对得上）
