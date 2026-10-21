@@ -216,6 +216,41 @@ final class ScanReliabilityTests: XCTestCase {
         XCTAssertEqual(keys, ["complete"])
     }
 
+    /// 0.3.48 及以前写的账本只存到秒：升级后必须照常命中，不然每个文件都要重读一遍
+    /// （2026-10-16 本机实测 58/58 个仍在的源文件全部失效、215.8 MB 要重读）
+    func testLegacyWholeSecondEntryStillHitsAfterUpgrade() async throws {
+        let url = try temporaryDirectory().appendingPathComponent("ledger.json")
+        try """
+        {"schemaVersion":\(PersistedCache.currentSchemaVersion),"savedAt":"2026-10-15T00:00:00Z","entries":[
+         {"filePath":"/src/a.jsonl","mtime":"2026-10-15T08:30:12Z","size":100,"records":[],"details":[]}]}
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let cache = FileMtimeCache(persistenceURL: url)
+        let load = await cache.loadFromDisk()
+        XCTAssertEqual(load, .loaded(1))
+        let actual = try XCTUnwrap(ISODateParser.parse("2026-10-15T08:30:12.734Z"))
+        let hit = await cache.lookup(filePath: "/src/a.jsonl", mtime: actual, size: 100)
+        let later = await cache.lookup(filePath: "/src/a.jsonl", mtime: actual.addingTimeInterval(1), size: 100)
+        let grown = await cache.lookup(filePath: "/src/a.jsonl", mtime: actual, size: 101)
+        XCTAssertNotNil(hit, "The file has not changed since the old version recorded it")
+        XCTAssertNil(later)
+        XCTAssertNil(grown)
+    }
+
+    /// 新写的条目带精确修改时间：同一秒内又写了同样长度的内容，也要重读
+    func testPreciseEntryRequiresTheExactModificationTime() async throws {
+        let url = try temporaryDirectory().appendingPathComponent("ledger.json")
+        let actual = try XCTUnwrap(ISODateParser.parse("2026-10-15T08:30:12.734Z"))
+        let cache = FileMtimeCache(persistenceURL: url)
+        await cache.store(FileCacheEntry(filePath: "/src/b.jsonl", mtime: actual, size: 10, records: []))
+        _ = await cache.saveToDisk()
+        let restored = FileMtimeCache(persistenceURL: url)
+        await restored.loadFromDisk()
+        let hit = await restored.lookup(filePath: "/src/b.jsonl", mtime: actual, size: 10)
+        let sameSecond = await restored.lookup(filePath: "/src/b.jsonl", mtime: actual.addingTimeInterval(0.1), size: 10)
+        XCTAssertNotNil(hit, "Precision survives the ISO 8601 round trip")
+        XCTAssertNil(sameSecond)
+    }
+
     func testIncompatibleLedgerBytesAreNeverOverwritten() async throws {
         let url = try temporaryDirectory().appendingPathComponent("ledger.json")
         let original = Data("{\"schemaVersion\":999,\"futurePrivateData\":true}".utf8)

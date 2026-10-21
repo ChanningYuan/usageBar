@@ -44,12 +44,16 @@ public actor FileMtimeCache {
     }
 
     /// 查缓存。mtime 和 size 都对得上才返回，否则返回 nil（让调用方重新解析）。
-    /// 精确比较修改时间；可选精度字段兼容旧ISO日期，不再把同秒同长度变更误认为命中。
+    /// 带精确修改时间的条目（0.3.49 起写入）精确比较，同一秒内写了同样长度也认得出来；
+    /// 0.3.48 及以前写的条目只存到秒（ISO 8601 不带小数），沿用原来的 1 秒容差——
+    /// 精确比较会让升级后每个文件都对不上、全部重读（2026-10-16 本机实测 58/58 个源文件、215.8 MB）。
     /// size 必须完全相等（文件内容有变化时 size 一般也变）。
     public func lookup(filePath: String, mtime: Date, size: Int) -> FileCacheEntry? {
         guard let entry = entries[filePath] else { return nil }
-        guard (entry.preciseModificationTime ?? entry.mtime.timeIntervalSince1970) == mtime.timeIntervalSince1970 else {
-            return nil
+        if let precise = entry.preciseModificationTime {
+            guard precise == mtime.timeIntervalSince1970 else { return nil }
+        } else {
+            guard abs(entry.mtime.timeIntervalSince1970 - mtime.timeIntervalSince1970) < 1.0 else { return nil }
         }
         guard entry.size == size else { return nil }
         ScanContext.current?.cacheHit()
