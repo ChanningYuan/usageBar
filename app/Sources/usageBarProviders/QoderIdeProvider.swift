@@ -4,6 +4,11 @@ import usageBarCore
 
 /// Shared read-only SQLite contract: bounded lock waits, coherent snapshots and true cancellation.
 /// Errors intentionally expose only categories, never SQL rows or personal paths.
+///
+/// ⚠️ 读的都是别家 App 的库，多为 WAL 模式：普通只读要靠宿主 App 运行时留下的 `-shm` 才打得开，
+/// App 一关 `-shm` 没了，第一次读就报「unable to open database file」（千问办公 10-16、Qoder IDE 10-19 实测；
+/// 0.3.47 把这当成空库，Qoder IDE 一关主列表就被清成 0）。所以先按普通只读开（App 开着时能看到 WAL 里
+/// 最新的写入），打不开再按 `immutable=1` 读文件现状——App 关着时库不会再变，读出来就是完整的，也不会在别人的库旁边留文件。
 enum UsageSQLite {
     static func sourceExists(path: String) throws -> Bool {
         try ScanContext.checkCancellation()
@@ -49,15 +54,8 @@ enum UsageSQLite {
     static func read<T>(path: String, _ body: (OpaquePointer) throws -> T) throws -> T {
         try ScanContext.checkCancellation()
         ScanContext.current?.setStage(.reading)
-        var handle: OpaquePointer?
-        let code = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil)
-        guard code == SQLITE_OK, let database = handle else {
-            if let handle { sqlite3_close(handle) }
-            throw failure(code)
-        }
+        let database = try open(path: path)
         defer { sqlite3_close(database) }
-        // Do not wait indefinitely on an exclusive writer; the user can retry this tool.
-        sqlite3_busy_timeout(database, 250)
         let progress = ProgressState()
         let pointer = Unmanaged.passRetained(progress).toOpaque()
         defer {
@@ -78,6 +76,39 @@ enum UsageSQLite {
             sqlite3_exec(database, "ROLLBACK", nil, nil, nil)
             throw error
         }
+    }
+
+    /// 先普通只读，宿主 App 关着（`-shm` 没了）才退到 `immutable=1`。只在「打不开」时退：
+    /// 被别人锁住（BUSY）说明 App 正在写，这时按快照读会读到写了一半的库。
+    private static func open(path: String) throws -> OpaquePointer {
+        var code = SQLITE_CANTOPEN
+        for immutable in [false, true] {
+            var handle: OpaquePointer?
+            code = sqlite3_open_v2(uri(path: path, immutable: immutable), &handle,
+                                   SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+            guard code == SQLITE_OK, let database = handle else {
+                if let handle { sqlite3_close(handle) }
+                if code & 0xff == SQLITE_CANTOPEN { continue }
+                break
+            }
+            // Do not wait indefinitely on an exclusive writer; the user can retry this tool.
+            sqlite3_busy_timeout(database, 250)
+            // 打开是惰性的，第一次读才真正碰文件
+            code = sqlite3_exec(database, "SELECT count(*) FROM sqlite_master", nil, nil, nil)
+            if code == SQLITE_OK { return database }
+            sqlite3_close(database)
+            if code & 0xff != SQLITE_CANTOPEN { break }
+        }
+        try ScanContext.checkCancellation()
+        throw failure(code)
+    }
+
+    /// SQLite URI 里 `?` `#` `%` 有特殊含义，路径里出现要转义（空格等其他字符 SQLite 原样接受）
+    static func uri(path: String, immutable: Bool) -> String {
+        let escaped = path.replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "?", with: "%3f")
+            .replacingOccurrences(of: "#", with: "%23")
+        return "file:\(escaped)?mode=ro" + (immutable ? "&immutable=1" : "")
     }
 
     static func prepare(_ sql: String, database: OpaquePointer) throws -> OpaquePointer {
@@ -172,7 +203,10 @@ public struct QoderIdeProvider: UsageProvider {
         let meta = try UsageSQLite.Snapshot.capture(path: path)
 
         let records: [FileDailyRecord]
-        if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size) {
+        // 命中但是空的：0.3.47 及以前 IDE 关着时库打不开、存了一条空记录，库没再变过就一直命中它、主列表恒 0
+        // （v0.3.48 发版自检时发现）。空库重读一次很便宜，空就别信缓存。
+        if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size),
+           !entry.records.isEmpty {
             records = entry.records
         } else {
             records = try parseDB(path: path)
@@ -191,8 +225,8 @@ public struct QoderIdeProvider: UsageProvider {
         return records
     }
 
-    /// 用系统 SQLite3 库读取(macOS 自带,无需链接配置)。
-    /// 以 read-only 模式打开(URI),允许 WAL 并发,不干扰 Qoder 自身写入。
+    /// 用系统 SQLite3 库只读读取(macOS 自带,无需链接配置);IDE 关着时退到快照方式,见 `UsageSQLite`。
+    /// 打不开照常抛出:账本里上次的数原样保留,不再存成空(0.3.47 存空 → 主列表清 0、详情页还有数)。
     private func parseDB(path: String) throws -> [FileDailyRecord] {
         try UsageSQLite.read(path: path) { db in
         let sql = """

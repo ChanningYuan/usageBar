@@ -208,6 +208,13 @@ public struct FileDetailRecord: Codable, Sendable, Equatable {
         self.timedMillis = timing?.millis
     }
 
+    /// 换个标题的副本（Codex 侧栏改名后，账本里的标题跟着改）
+    public func retitled(_ newTitle: String) -> FileDetailRecord {
+        FileDetailRecord(provider: provider, date: date, sessionId: sessionId, title: newTitle, model: model,
+                         lastActivity: lastActivity, tokens: tokens, source: source, nativeCost: nativeCost,
+                         timing: timing)
+    }
+
     /// 输出速度分量；旧版本解析的条目为 nil（见 `timedOutput` 的说明）。
     public var timing: GenerationTiming? {
         guard let o = timedOutput, let ms = timedMillis else { return nil }

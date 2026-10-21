@@ -18,17 +18,13 @@ import usageBarCore
 /// 带按文件 mtime 的内存缓存（缓存的是「原始事件 + meta」，窗口无关）；差分 / 归窗在 `detail()` 里做，
 /// 因为 fork 基线依赖跨文件的处理顺序。
 public actor CodexDetailScanner {
-    public static let shared = CodexDetailScanner(
-        checkpointDirectory: UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"))
-    private let checkpoints: ScanCheckpointStore
-    public init(checkpointDirectory: URL? = nil) {
-        checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
-    }
+    public static let shared = CodexDetailScanner()
+    public init() {}
 
     /// 一条 token_count：累计 `total_token_usage` + 单次 `last_token_usage`（可能缺）+ 当时模型。
     private typealias Ev = CodexTokenEvent
 
-    private struct Meta: Codable {
+    private struct Meta {
         let ownId: String
         let forkedFromId: String?
         let isSubagent: Bool
@@ -38,37 +34,18 @@ public actor CodexDetailScanner {
         let lastActivity: Date
     }
 
-    private struct FileParse: Codable {
+    private struct FileParse {
         let events: [Ev]
-        // Preserve the main reader's distinct outer-type/literal-prefilter semantics.
-        let mainEvents: [Ev]
         let meta: Meta
     }
 
     private struct CacheEntry {
-        let snapshot: ScanFileSnapshot
+        let mtime: Date
+        let size: Int
         let parse: FileParse
     }
 
     private var cache: [String: CacheEntry] = [:]
-
-    /// A single complete parse feeds both projections. The main reader still owns its
-    /// original first-five-lines metadata and lineage calculation; this only shares IO/JSON.
-    func mainEvents(url: URL) throws -> [CodexTokenEvent] {
-        try parsedFile(url: url).mainEvents
-    }
-
-    private func parsedFile(url: URL) throws -> FileParse {
-        let m = try ScanFileSnapshot.capture(at: url)
-        if let cached = cache[url.path], cached.snapshot == m {
-            ScanContext.current?.cacheHit()
-            return cached.parse
-        }
-        let parsed = try parse(url: url)
-        try m.verifyUnchanged(at: url)
-        cache[url.path] = CacheEntry(snapshot: m, parse: parsed)
-        return parsed
-    }
 
     // MARK: - 对外入口
 
@@ -95,16 +72,14 @@ public actor CodexDetailScanner {
         for url in files {
             try ScanContext.checkCancellation()
             let path = url.path
-            let m = try ScanFileSnapshot.capture(at: url)
+            guard let m = FileMetadata.read(at: path) else { continue }
 
             let fp: FileParse
-            if let c = cache[path], c.snapshot == m {
-                ScanContext.current?.cacheHit()
+            if let c = cache[path], c.mtime == m.mtime, c.size == m.size {
                 fp = c.parse
             } else {
                 let parsed = try parse(url: url)
-                try m.verifyUnchanged(at: url)
-                cache[path] = CacheEntry(snapshot: m, parse: parsed)
+                cache[path] = CacheEntry(mtime: m.mtime, size: m.size, parse: parsed)
                 fp = parsed
             }
             guard !fp.events.isEmpty else { continue }
@@ -113,7 +88,6 @@ public actor CodexDetailScanner {
 
             let (deltas, maxTotal) = Self.lineage(fp, sessionFinal: sessionFinal)
             for d in deltas {
-                try ScanContext.checkCancellation()
                 let date = DailyAggregator.dateString(for: d.ts)
                 guard inWindow(date) else { continue }
                 let tb = Self.breakdown(d.delta)
@@ -165,89 +139,78 @@ public actor CodexDetailScanner {
     /// 数据可能已变（主刷新后）→ 清缓存，下次重扫。
     public func invalidate() { cache.removeAll() }
 
-    /// 全量扫描并产出**写进持久账本的明细条目**（v0.3.33，issue #8）。
+    // MARK: - 账本明细（v0.3.48：一个对话文件一条，主列表的数由这些行汇总）
+
+    /// 单个 rollout 文件 → 账本明细行（会话 × 模型 × 日期）+ 历史最大累计（给后面的分叉对话当基线）。
     ///
-    /// ⚠️ **不能像 Claude 系那样按单文件独立产明细**：Codex 的 `fork` 会把父会话整段 token
-    /// replay 进新文件，必须拿父会话的 final 当差分基线（见 `CodexProvider` 文件头的
-    /// 「fork / resume 跨文件去重」段）。基线是**跨文件**状态，逐文件各算各的会把 replay 段
-    /// 重复计成新增（同事机实测 2~2.5 倍虚高）。所以这里整体扫一遍、按文件名时间序处理，
-    /// 与主行口径逐字一致。
-    public func allDetails(providerId: String, root: URL,
-                           requirePath: String? = nil) async throws -> [FileDetailRecord] {
-        let files = try allFiles(root: root, requirePath: requirePath)
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        let threadNames = try loadThreadNames(sessionsDir: root)
-        return try allDetails(providerId: providerId, files: files, threadNames: threadNames)
+    /// ⚠️ 0.3.47 及以前是 `allDetails`：全部文件的明细合成**一条**账本、每轮按现存文件整条覆盖——
+    /// 文件被 Codex 压缩（10-16 起）或被手动删掉，明细就跟着没了，主列表却还在（本机 79 天对不上）。
+    /// 现在与 Claude Code 同一做法：明细和主列表存进同一条按文件的账本，文件没了这一条照样留着。
+    /// 差分与归账与 `detail()` 逐字一致（`CodexLineage`）；`baseline` 由调用方按分叉规则给。
+    ///
+    /// 抛错 = 这次读不了（压缩文件坏了 / 还没写完 / 用户停止读取），调用方应保留上次的数。
+    /// `keepInMemory`：分叉对话每轮要按最新基线重算，解析结果留在内存里；普通对话算完就进账本，不占内存。
+    func fileDetails(url: URL, sessionKey: String, baseline: CodexUsage, providerId: String,
+                     threadNames: [String: String], keepInMemory: Bool) throws
+        -> (details: [FileDetailRecord], maxTotal: CodexUsage) {
+        let fp = try cachedParse(url: url, keep: keepInMemory)
+        let meta = fp.meta
+        let sid = meta.ownId.isEmpty ? sessionKey : meta.ownId
+        let r = CodexLineage.deltas(events: fp.events, baseline: baseline)
+
+        var acc: [String: TokenBreakdown] = [:]          // key = model|date
+        var accTiming: [String: GenerationTiming] = [:]
+        var lastAt = Date.distantPast
+        for d in r.deltas where d.delta.total > 0 {
+            let date = DailyAggregator.dateString(for: d.ts)
+            let model = d.model.isEmpty ? meta.firstModel : d.model
+            let key = "\(model)\u{0}\(date)"
+            acc[key, default: TokenBreakdown()].add(Self.breakdown(d.delta))
+            // 只给「真实计入」的增量计时（继承快照 / replay / 重复事件根本不产出增量），输出用计入的那个数
+            accTiming[key, default: GenerationTiming()].add(output: d.delta.output, millis: d.genMillis)
+            lastAt = max(lastAt, d.ts)
+        }
+        let title = threadNames[sid] ?? meta.title
+            ?? meta.cwd.map { ($0 as NSString).lastPathComponent } ?? ""
+        let details = acc.map { key, tb -> FileDetailRecord in
+            let parts = key.components(separatedBy: "\u{0}")
+            return FileDetailRecord(provider: providerId, date: parts[1], sessionId: sid,
+                                    title: title, model: parts[0],
+                                    lastActivity: lastAt == .distantPast ? meta.lastActivity : lastAt,
+                                    tokens: tb, timing: accTiming[key] ?? GenerationTiming())
+        }.sorted { ($0.date, $0.model) < ($1.date, $1.model) }
+        return (details, r.maxTotal)
     }
 
-    /// The provider supplies one immutable dependency-group list for both totals and details.
-    /// Do not enumerate here: a concurrently created or damaged unrelated session must not
-    /// change this group's input or prevent its confirmed result from being committed.
-    func allDetails(providerId: String, files: [URL], threadNames: [String: String]) throws -> [FileDetailRecord] {
+    /// 侧栏标题（每轮现读，改名后下一轮就跟上）
+    func threadNames(sessionsDir: URL) throws -> [String: String] {
+        try loadThreadNames(sessionsDir: sessionsDir)
+    }
 
-        var sessionFinal: [String: CodexUsage] = [:]
-        var acc: [String: TokenBreakdown] = [:]        // key = session|model|date
-        var accTiming: [String: GenerationTiming] = [:] // 同 key 的速度分量（v0.3.47）
-        var sessMeta: [String: Meta] = [:]
-        var lastAt: [String: Date] = [:]
+    /// 文件头的 session_meta（是不是分叉、原对话是谁），按修改时间 + 大小缓存在内存里。
+    /// 压缩文件每次读都要解压开头一段，209 个文件每轮约 0.14 秒（v0.3.48 实测），文件没变就别再解。
+    func sessionMeta(url: URL) -> CodexProvider.SessionMeta? {
+        let path = url.path
+        guard let m = FileMetadata.read(at: path) else { return nil }
+        if let c = metaCache[path], c.mtime == m.mtime, c.size == m.size { return c.meta }
+        let meta = CodexProvider.readFirstSessionMeta(url: url)
+        metaCache[path] = (m.mtime, m.size, meta)
+        return meta
+    }
 
-        for url in files {
-            try ScanContext.checkCancellation()
-            let path = url.path
-            let m = try ScanFileSnapshot.capture(at: url)
+    private var metaCache: [String: (mtime: Date, size: Int, meta: CodexProvider.SessionMeta?)] = [:]
 
-            let fp: FileParse
-            if let c = cache[path], c.snapshot == m {
-                ScanContext.current?.cacheHit()
-                fp = c.parse
-            } else {
-                let parsed = try parse(url: url)
-                try m.verifyUnchanged(at: url)
-                cache[path] = CacheEntry(snapshot: m, parse: parsed)
-                fp = parsed
-            }
-            guard !fp.events.isEmpty else { continue }
-            let meta = fp.meta
-            let sid = meta.ownId.isEmpty ? path : meta.ownId
-
-            let (deltas, maxTotal) = Self.lineage(fp, sessionFinal: sessionFinal)
-            for d in deltas {
-                try ScanContext.checkCancellation()
-                let date = DailyAggregator.dateString(for: d.ts)
-                let model = d.model.isEmpty ? meta.firstModel : d.model
-                let key = "\(sid)\u{0}\(model)\u{0}\(date)"
-                acc[key, default: TokenBreakdown()].add(Self.breakdown(d.delta))
-                // 只给「真实计入」的增量计时（继承快照 / replay / 重复事件根本不产出增量），输出用计入的那个数
-                accTiming[key, default: GenerationTiming()].add(output: d.delta.output, millis: d.genMillis)
-                lastAt[sid] = max(lastAt[sid] ?? .distantPast, d.ts)
-            }
-
-            if !meta.ownId.isEmpty {
-                sessionFinal[meta.ownId] = (sessionFinal[meta.ownId] ?? .zero).componentMax(maxTotal)
-            }
-            if let existing = sessMeta[sid] {
-                sessMeta[sid] = Meta(ownId: existing.ownId, forkedFromId: existing.forkedFromId,
-                                     isSubagent: existing.isSubagent,
-                                     title: existing.title ?? meta.title,
-                                     cwd: existing.cwd ?? meta.cwd,
-                                     firstModel: existing.firstModel.isEmpty ? meta.firstModel : existing.firstModel,
-                                     lastActivity: max(existing.lastActivity, meta.lastActivity))
-            } else {
-                sessMeta[sid] = meta
-            }
+    private func cachedParse(url: URL, keep: Bool) throws -> FileParse {
+        let path = url.path
+        if let m = FileMetadata.read(at: path), let c = cache[path], c.mtime == m.mtime, c.size == m.size {
+            ScanContext.current?.cacheHit()
+            return c.parse
         }
-
-        return acc.map { (key, tb) in
-            let parts = key.components(separatedBy: "\u{0}")
-            let sid = parts[0], model = parts[1], date = parts[2]
-            let mt = sessMeta[sid]
-            let title = threadNames[sid] ?? mt?.title
-                ?? mt?.cwd.map { ($0 as NSString).lastPathComponent } ?? ""
-            return FileDetailRecord(provider: providerId, date: date, sessionId: sid,
-                                    title: title, model: model,
-                                    lastActivity: lastAt[sid] ?? mt?.lastActivity ?? .distantPast,
-                                    tokens: tb, timing: accTiming[key] ?? GenerationTiming())
-        }
+        cache.removeValue(forKey: path)
+        let m = FileMetadata.read(at: path)
+        let parsed = try parse(url: url)
+        if keep, let m { cache[path] = CacheEntry(mtime: m.mtime, size: m.size, parse: parsed) }
+        return parsed
     }
 
     // MARK: - 差分（与 CodexProvider 同一状态机）
@@ -281,7 +244,7 @@ public actor CodexDetailScanner {
 
     /// Codex 会话正经标题源：`~/.codex/session_index.jsonl`（每行 `{id, thread_name, updated_at}`，
     /// 与 Codex Desktop 侧栏同一份）。返回 sessionId → thread_name。每次 `detail()` 现读、始终最新。
-    func loadThreadNames(sessionsDir: URL) throws -> [String: String] {
+    private func loadThreadNames(sessionsDir: URL) throws -> [String: String] {
         let url = sessionsDir.deletingLastPathComponent().appendingPathComponent("session_index.jsonl")
         guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
         var map: [String: String] = [:]
@@ -307,12 +270,7 @@ public actor CodexDetailScanner {
     ]
 
     private func parse(url: URL) throws -> FileParse {
-        let snapshot = try ScanFileSnapshot.capture(at: url)
-        // Derived output only: leave old checkpoints and the historical ledger untouched.
-        if let saved = try checkpoints.load(kind: "codex-combined-events", source: url, snapshot: snapshot,
-                                            version: 2, as: FileParse.self) { return saved }
         var events: [Ev] = []
-        var mainEvents: [Ev] = []
         var ownId = ""; var forkedFrom: String? = nil; var isSub = false
         var title: String? = nil; var cwd: String? = nil
         var currentModel = ""; var firstModel = ""
@@ -327,22 +285,7 @@ public actor CodexDetailScanner {
         var inputTs: [String] = []
         var prevEnd: String? = nil
 
-        try JSONLReader.forEachDecodedLine(at: url) { obj, rawLineContains in
-            // Parse token fields once, but apply each old reader's own selection rule.
-            // Main accepts payload.type without requiring an outer event_msg; details do not.
-            let tokenEvent: Ev?
-            if let payload = obj["payload"] as? [String: Any],
-               (payload["type"] as? String) == "token_count",
-               let info = payload["info"] as? [String: Any],
-               let usage = info["total_token_usage"] as? [String: Any],
-               let tsStr = obj["timestamp"] as? String,
-               let ts = ISODateParser.parse(tsStr) {
-                let last = (info["last_token_usage"] as? [String: Any]).map(CodexProvider.usageVector)
-                tokenEvent = Ev(ts: ts, total: CodexProvider.usageVector(usage), last: last)
-                // A JSON-escaped token_count string historically passes detail parsing but
-                // may not match main's byte needle. Check only candidate events, lazily.
-                if rawLineContains(CodexProvider.lineNeedle) { mainEvents.append(tokenEvent!) }
-            } else { tokenEvent = nil }
+        try JSONLReader.forEachLine(at: url) { obj in
             guard let type = obj["type"] as? String,
                   let payload = obj["payload"] as? [String: Any] else { return }
             switch type {
@@ -385,8 +328,13 @@ public actor CodexDetailScanner {
                             title = String(t.prefix(60))
                         }
                     }
-                } else if pt == "token_count", let tokenEvent {
+                } else if pt == "token_count",
+                          let info = payload["info"] as? [String: Any],
+                          let usage = info["total_token_usage"] as? [String: Any],
+                          let tsStr = obj["timestamp"] as? String,
+                          let ts = ISODateParser.parse(tsStr) {
                     // 与 CodexProvider.parseRawEvents 同一解析（含 total_tokens 回退、last 可缺）
+                    let last = (info["last_token_usage"] as? [String: Any]).map(CodexProvider.usageVector)
                     var genMillis: Int? = nil
                     if let first = genTs.min(), let end = genTs.max() {
                         let start = inputTs.filter { $0 <= first }.max() ?? prevEnd
@@ -397,21 +345,19 @@ public actor CodexDetailScanner {
                         genTs.removeAll()
                         prevEnd = end
                     }   // 没有新生成内容 = 重复的用量事件，不计时，缓冲留着
-                    events.append(Ev(ts: tokenEvent.ts, total: tokenEvent.total,
-                                     last: tokenEvent.last, model: currentModel, genMillis: genMillis))
-                    lastTs = max(lastTs, tokenEvent.ts)
+                    events.append(Ev(ts: ts, total: CodexProvider.usageVector(usage), last: last,
+                                     model: currentModel, genMillis: genMillis))
+                    lastTs = max(lastTs, ts)
                 }
 
             default:
                 break
             }
-        }
+        }   // 读不了（压缩文件坏了 / 还没写完 / 停止读取）照常抛出：别拿读了一半的数入账
 
+        // 没有用量事件（刚建的对话等）照样返回：调用方据此写一条空账本，下轮文件不变就不用重读
         let meta = Meta(ownId: ownId, forkedFromId: forkedFrom, isSubagent: isSub,
                         title: title, cwd: cwd, firstModel: firstModel, lastActivity: lastTs)
-        let parsed = FileParse(events: events, mainEvents: mainEvents, meta: meta)
-        try snapshot.verifyUnchanged(at: url)
-        try checkpoints.save(parsed, kind: "codex-combined-events", source: url, snapshot: snapshot, version: 2)
-        return parsed
+        return FileParse(events: events, meta: meta)
     }
 }

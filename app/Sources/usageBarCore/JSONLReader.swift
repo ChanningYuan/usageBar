@@ -1,4 +1,5 @@
 import Foundation
+import CZstd
 
 /// JSONL 流式读取辅助。
 ///
@@ -81,6 +82,10 @@ public enum JSONLReader {
         let malformedBefore = context?.snapshot().malformedLines ?? 0
         do {
         let before = try ScanFileSnapshot.capture(at: url)
+        if url.pathExtension == "zst" {
+            context?.setStage(.parsing)
+            try forEachZstdLineBytes(at: url, context: context, body: body)
+        } else {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         context?.setStage(.parsing)
         try data.withUnsafeBytes { raw in
@@ -109,17 +114,89 @@ public enum JSONLReader {
             try handle(lineStart, data.count - lineStart)
             context?.processedBytes(data.count - reportedBytes)
         }
+        }
         try before.verifyUnchanged(at: url)
         // Do not change standalone parser semantics. Production scans always carry a
         // context; failing before returning prevents later files from resetting the
         // current-file guard and accidentally committing a tainted combined result.
         if let context, context.snapshot().malformedLines > malformedBefore { throw ScanFailure.malformedData }
         context?.finishedFile()
+        } catch let stop as StopReading {
+            throw stop   // 调用方读够了主动停，不算读取失败
         } catch {
             let failure = ScanFailure.classify(error)
             ScanContext.current?.recordFailure(failure)
             throw failure
         }
+    }
+
+    /// 回调里抛它 = 提前停（只读文件头几行时用，压缩文件不必整份解压）。调用方用 `try?` 吞掉即可。
+    public struct StopReading: Error { public init() {} }
+
+    /// 压缩文件坏了或没写完（最后一帧不完整）。调用方应当成「这次读不了」，别拿读了一半的数入账。
+    public struct CorruptCompressedFile: Error {}
+
+    /// `.jsonl.zst`（zstd 压缩的 JSONL）：Codex 桌面版 2026-10-16 起把旧对话日志压成这样（本机 209 个，
+    /// 压缩后 474 MB、解压后 1.46 GB）。边解压边按行交出，不把整份解压结果放进内存；
+    /// 预筛 / 解析 / 回调与未压缩文件完全一致（v0.3.48）。进度按读过的压缩字节算，与发现阶段的文件大小同一口径。
+    private static func forEachZstdLineBytes(
+        at url: URL, context: ScanContext?, body: (_ line: UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        guard let dctx = ZSTD_createDCtx() else { throw CorruptCompressedFile() }
+        defer { ZSTD_freeDCtx(dctx) }
+
+        var out = [UInt8](repeating: 0, count: ZSTD_DStreamOutSize())
+        var pending: [UInt8] = []
+        var searchFrom = 0          // pending 里已确认没有换行的前缀长度（长行跨很多块时不重复扫）
+        var lastResult = 0          // 0 = 一帧刚好解完；非 0 = 帧还没完
+
+        func emit(_ line: ArraySlice<UInt8>) throws {
+            try ScanContext.checkCancellation()
+            guard !line.isEmpty else { return }
+            try line.withUnsafeBytes { try body($0) }
+        }
+        /// 解一次，把新吐出的字节按换行切给回调；返回这次吐出了多少
+        func decodeStep(_ input: inout ZSTD_inBuffer) throws -> Int {
+            let produced = try out.withUnsafeMutableBytes { ob -> Int in
+                var output = ZSTD_outBuffer(dst: ob.baseAddress, size: ob.count, pos: 0)
+                let rc = ZSTD_decompressStream(dctx, &output, &input)
+                if ZSTD_isError(rc) != 0 { throw CorruptCompressedFile() }
+                lastResult = rc
+                return output.pos
+            }
+            guard produced > 0 else { return 0 }
+            pending.append(contentsOf: out[0..<produced])
+            var lineStart = 0
+            var i = searchFrom
+            while i < pending.count {
+                if pending[i] == 0x0A {
+                    try emit(pending[lineStart..<i])
+                    lineStart = i + 1
+                }
+                i += 1
+            }
+            pending.removeSubrange(0..<lineStart)
+            searchFrom = pending.count
+            return produced
+        }
+
+        while let chunk = try file.read(upToCount: ZSTD_DStreamInSize()), !chunk.isEmpty {
+            try ScanContext.checkCancellation()
+            try chunk.withUnsafeBytes { raw in
+                var input = ZSTD_inBuffer(src: raw.baseAddress, size: raw.count, pos: 0)
+                while input.pos < input.size { _ = try decodeStep(&input) }
+            }
+            context?.processedBytes(chunk.count)
+        }
+        // 输入读完时解码器里可能还压着没吐出的内容（上一次输出缓冲恰好写满），吐干净再判断帧是否完整
+        while lastResult != 0 {
+            var input = ZSTD_inBuffer(src: nil, size: 0, pos: 0)
+            guard try decodeStep(&input) > 0 else { break }
+        }
+        guard lastResult == 0 else { throw CorruptCompressedFile() }   // 文件在压缩途中被读到：这次不算
+        try emit(pending[...])                                         // 尾行无换行
     }
 
     /// 对 glob 路径下所有 jsonl 文件逐行遍历。

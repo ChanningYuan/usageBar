@@ -188,9 +188,9 @@ final class OutputSpeedTests: XCTestCase {
 
     // MARK: - 千问办公 / Qoder CLI segments
 
-    func testCodexSpeedSurvivesPersistentParseReuseAfterRelaunch() async throws {
+    /// 第二轮命中账本、不重读文件：速度跟着明细一起留着
+    func testCodexSpeedSurvivesLedgerReuse() async throws {
         let home = dir.appendingPathComponent(".codex")
-        let checkpoints = dir.appendingPathComponent("checkpoints")
         _ = try write([
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"speed-relaunch\",\"source\":\"cli\"}}",
             "{\"type\":\"turn_context\",\"payload\":{\"model\":\"synthetic-model\"}}",
@@ -199,12 +199,10 @@ final class OutputSpeedTests: XCTestCase {
             codexTokenCount("2026-10-13T06:00:07.000Z", total: (1_000, 100), last: (1_000, 100)),
         ], to: ".codex/sessions/rollout-2026-10-13T14-00-00-speed-relaunch.jsonl")
 
+        let ledger = FileMtimeCache()
         for round in 0..<2 {
-            let ledger = FileMtimeCache()
             let context = ScanContext(providerID: "codex")
-            let provider = CodexProvider(codexHome: home, cache: ledger,
-                detailScanner: CodexDetailScanner(checkpointDirectory: checkpoints),
-                checkpointDirectory: checkpoints)
+            let provider = CodexProvider(codexHome: home, cache: ledger, detailScanner: CodexDetailScanner())
             let rows = try await ScanContext.$current.withValue(context) { try await provider.fetchDailyRecords() }
             let details = await ledger.details(forProvider: "codex")
             XCTAssertEqual(rows.reduce(0) { $0 + $1.token }, 1_100)

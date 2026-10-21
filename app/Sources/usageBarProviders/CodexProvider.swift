@@ -58,56 +58,53 @@ public struct CodexProvider: UsageProvider {
     /// 持久账本（生产 = `.shared`；单测注入独立实例，不碰真实账本）
     private let cache: FileMtimeCache
     private let detailScanner: CodexDetailScanner
-    private let checkpoints: ScanCheckpointStore
-    /// Test-injected phase timing; production has no observer and never emits source metadata.
-    private let onTiming: (@Sendable (String, TimeInterval) -> Void)?
-    private let sharesFileParsing: Bool
 
     private var sessionsDir: URL { codexHome.appendingPathComponent("sessions") }
     private var archivedDir: URL { CodexRolloutFiles.archivedDir(forSessions: sessionsDir) }
 
     public init() {
         self.init(codexHome: UsageRuntime.sourceHomeDirectory.appendingPathComponent(".codex"),
-                  cache: .shared, detailScanner: .shared,
-                  checkpointDirectory: UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"))
+                  cache: .shared, detailScanner: .shared)
     }
 
-    init(codexHome: URL, cache: FileMtimeCache, detailScanner: CodexDetailScanner,
-         checkpointDirectory: URL? = nil,
-         onTiming: (@Sendable (String, TimeInterval) -> Void)? = nil,
-         sharesFileParsing: Bool = true) {
+    init(codexHome: URL, cache: FileMtimeCache, detailScanner: CodexDetailScanner) {
         self.codexHome = codexHome
         self.cache = cache
         self.detailScanner = detailScanner
-        self.checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
-        self.onTiming = onTiming
-        self.sharesFileParsing = sharesFileParsing
     }
 
     // MARK: - session_meta 解析
 
     /// 首条 session_meta 提炼出的去重决策信息
-    struct SessionMeta: Sendable, Equatable {
+    struct SessionMeta: Sendable {
         let ownId: String
         let forkedFromId: String?
         let isSubagent: Bool
     }
 
     /// 只读文件头部前几行，取第一条 `session_meta`（mmap，轻量；不读全文件）。
-    func readFirstSessionMeta(url: URL, verifySnapshot: Bool = true) throws -> SessionMeta? {
-        try ScanContext.checkCancellation()
-        let before = try ScanFileSnapshot.capture(at: url)
-        do {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+    static func readFirstSessionMeta(url: URL) -> SessionMeta? {
+        if url.pathExtension == "zst" {
+            // 压缩的旧日志（v0.3.48）：边解压边读，拿到第一条 session_meta 就停，不整份解压。
+            // 只看文件头，不进本次读取的进度与失败统计：读不了按普通对话处理，正文读取时会如实报告
+            var found: SessionMeta?
+            var scanned = 0
+            ScanContext.$current.withValue(nil) { _ = try? JSONLReader.forEachLine(at: url) { obj in
+                scanned += 1
+                if (obj["type"] as? String) == "session_meta", let payload = obj["payload"] as? [String: Any] {
+                    found = SessionMeta(ownId: (payload["id"] as? String) ?? "",
+                                        forkedFromId: payload["forked_from_id"] as? String,
+                                        isSubagent: (payload["source"] as? [String: Any])?["subagent"] != nil)
+                }
+                if found != nil || scanned >= 5 { throw JSONLReader.StopReading() }
+            } }
+            return found
+        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         var start = data.startIndex
         var scanned = 0
         while start < data.endIndex && scanned < 5 {
-            try ScanContext.checkCancellation()
-            var nl = start
-            while nl < data.endIndex && data[nl] != 0x0A {
-                if (nl - start) % 65_536 == 0 { try ScanContext.checkCancellation() }
-                nl += 1
-            }
+            let nl = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
             if nl > start,
                let obj = try? JSONSerialization.jsonObject(with: Data(data[start..<nl])) as? [String: Any],
                (obj["type"] as? String) == "session_meta",
@@ -116,19 +113,12 @@ public struct CodexProvider: UsageProvider {
                 let forkedFrom = payload["forked_from_id"] as? String
                 // subagent：source 是 dict 且含 subagent 键（普通文件 source 是字符串 cli/vscode/exec）
                 let isSub = (payload["source"] as? [String: Any])?["subagent"] != nil
-                if verifySnapshot { try before.verifyUnchanged(at: url) }
                 return SessionMeta(ownId: ownId, forkedFromId: forkedFrom, isSubagent: isSub)
             }
             start = nl < data.endIndex ? data.index(after: nl) : data.endIndex
             scanned += 1
         }
-        if verifySnapshot { try before.verifyUnchanged(at: url) }
         return nil
-        } catch {
-            let failure = ScanFailure.classify(error)
-            ScanContext.current?.recordFailure(failure)
-            throw failure
-        }
     }
 
     // MARK: - 差分核心（纯函数，可测；实现在 CodexLineage）
@@ -194,14 +184,9 @@ public struct CodexProvider: UsageProvider {
 
     /// 遍历单个 rollout 文件，收集所有有效 token_count 事件（累计 + 单次增量）。
     /// `info==null` 的 token_count 跳过（不变量2）。`lineNeedle: nil` = 关预筛（对拍测试用）。
-    func parseRawEvents(url: URL, lineNeedle: String? = CodexProvider.lineNeedle,
-                        useCheckpoint: Bool = false) throws -> [CodexTokenEvent] {
-        let snapshot = try ScanFileSnapshot.capture(at: url)
-        if useCheckpoint, lineNeedle == Self.lineNeedle,
-           let saved = try checkpoints.load(kind: "codex-token-events", source: url, snapshot: snapshot,
-                                            version: 1, as: [CodexTokenEvent].self) { return saved }
+    func parseRawEvents(url: URL, lineNeedle: String? = CodexProvider.lineNeedle) -> [CodexTokenEvent] {
         var events: [CodexTokenEvent] = []
-        try JSONLReader.forEachLine(at: url, lineNeedle: lineNeedle) { obj in
+        try? JSONLReader.forEachLine(at: url, lineNeedle: lineNeedle) { obj in
             guard let payload = obj["payload"] as? [String: Any],
                   (payload["type"] as? String) == "token_count",
                   let info = payload["info"] as? [String: Any],
@@ -211,10 +196,6 @@ public struct CodexProvider: UsageProvider {
             else { return }
             let last = (info["last_token_usage"] as? [String: Any]).map(Self.usageVector)
             events.append(CodexTokenEvent(ts: ts, total: Self.usageVector(usage), last: last))
-        }
-        try snapshot.verifyUnchanged(at: url)
-        if useCheckpoint, lineNeedle == Self.lineNeedle {
-            try checkpoints.save(events, kind: "codex-token-events", source: url, snapshot: snapshot, version: 1)
         }
         return events
     }
@@ -269,230 +250,186 @@ public struct CodexProvider: UsageProvider {
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
         try ScanContext.checkCancellation()
-        let discoveryBegan = ProcessInfo.processInfo.systemUptime
-        let files = try CodexRolloutFiles.list(sessionsDir: sessionsDir)
-        onTiming?("discovery", ProcessInfo.processInfo.systemUptime - discoveryBegan)
-        guard !files.isEmpty else { return [] }
-        let migrating = await Self.needsLedgerMigration(cache: cache, sessionsDir: sessionsDir)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sessionsDir.path) || fm.fileExists(atPath: archivedDir.path) else { return [] }
 
-        // Read only the small headers first. A changing body is checked at the group's
-        // transaction boundary, not while building connectivity for unrelated sessions.
-        var metadata: [String: SessionMeta] = [:]
-        let metadataBegan = ProcessInfo.processInfo.systemUptime
-        for file in files {
-            try ScanContext.checkCancellation()
-            if let meta = try readFirstSessionMeta(url: file.url, verifySnapshot: false) {
-                metadata[file.url.path] = meta
-            }
+        // 活跃 + 归档两处（含 Codex 压缩过的 `.jsonl.zst`），按文件名去重、按文件名排序
+        // （字典序 == 时间序 → 父会话一定排在它的 fork 之前，单遍即可在处理 fork 前把父的 final 填进 sessionFinal）。
+        let files = try CodexRolloutFiles.list(sessionsDir: sessionsDir)
+
+        let migrating = await Self.needsLedgerMigration(cache: cache, sessionsDir: sessionsDir)
+        if migrating {
+            await Self.invalidateStaleEntries(
+                cache: cache, sessionsDir: sessionsDir,
+                existingFileNames: Set(files.map { CodexRolloutFiles.baseName($0.url.lastPathComponent) }))
         }
-        let groups = Self.independentGroups(files, metadata: metadata)
-        onTiming?("metadata", ProcessInfo.processInfo.systemUptime - metadataBegan)
-        var firstFailure: ScanFailure?
+
+        // v0.3.48：明细改成「一个对话文件一条、和主列表的数存在同一条」（见 `CodexDetailScanner.fileDetails`）。
+        // 旧版那条合成明细先删再写新的：中途被杀只会让明细暂时少一些，不会和新明细叠成双份。
+        await cache.removeEntry(forPath: Self.legacyDetailLedgerPath(sessionsDir: sessionsDir))
+
         let threadNames: [String: String]
-        do { threadNames = try await detailScanner.loadThreadNames(sessionsDir: sessionsDir) }
+        do { threadNames = try await detailScanner.threadNames(sessionsDir: sessionsDir) }
         catch {
+            // 侧栏标题读不了只影响标题：本轮沿用账本里的标题，记一条提醒，用量照常读
             try ScanContext.checkCancellation()
-            let failure = ScanFailure.classify(error)
-            firstFailure = failure
-            ScanContext.current?.discardFailedUnit(asWarning: failure)
+            ScanContext.current?.discardFailedUnit(asWarning: ScanFailure.classify(error))
             threadNames = [:]
         }
-
-        var allRecords: [FileDailyRecord] = []
-        for group in groups {
-            try ScanContext.checkCancellation()
-            do {
-                let records = try await readGroup(group, metadata: metadata,
-                                                  threadNames: threadNames, migrating: migrating)
-                allRecords.append(contentsOf: records)
-            } catch {
-                // A failed parent and every dependent fork are discarded together. Previously
-                // committed independent groups remain usable, including after cancellation.
-                try ScanContext.checkCancellation()
-                let failure = ScanFailure.classify(error)
-                if firstFailure == nil { firstFailure = failure }
-                ScanContext.current?.discardFailedUnit(asWarning: failure)
-            }
-        }
-        let finalFiles = try CodexRolloutFiles.list(sessionsDir: sessionsDir)
-        if finalFiles.map(\.url) != files.map(\.url) {
-            if firstFailure == nil { firstFailure = .sourceChanged }
-            ScanContext.current?.recordWarning(.sourceChanged)
-        }
-        // Useful groups are already in the ledger, but a partial read must not complete the
-        // first-success milestone or mark the old ledger algorithm as wholly migrated.
-        if let firstFailure { throw firstFailure }
-        if migrating {
-            guard await cache.store(FileCacheEntry(filePath: Self.ledgerAlgoMarkerPath(sessionsDir: sessionsDir),
-                                                  mtime: Date(), size: Self.ledgerAlgoVersion, records: [])) else {
-                try ScanContext.checkCancellation()
-                throw ScanFailure.readFailed
-            }
-        }
-        return allRecords
-    }
-
-    /// Same-session files and non-subagent fork ancestry form an indivisible accounting unit.
-    /// Missing parents are represented as graph nodes too, so sibling forks stay together.
-    private static func independentGroups(_ files: [CodexRolloutFiles.File],
-                                          metadata: [String: SessionMeta]) -> [[CodexRolloutFiles.File]] {
-        func identity(_ file: CodexRolloutFiles.File) -> String {
-            if let id = metadata[file.url.path]?.ownId, !id.isEmpty { return id }
-            // The filename still identifies a parent whose session_meta line is truncated.
-            // Without this fallback its readable children would be disconnected and their
-            // inherited replay could be mistaken for an independent session's new usage.
-            let name = file.url.lastPathComponent
-            let headerLength = "rollout-".count + "2026-10-03T01-00-00-".count
-            if name.hasPrefix("rollout-"), name.hasSuffix(".jsonl"), name.count > headerLength + ".jsonl".count {
-                return String(name.dropFirst(headerLength).dropLast(".jsonl".count))
-            }
-            return file.url.path
-        }
-        var parents: [String: String] = [:]
-        func representative(_ node: String) -> String {
-            var value = node
-            while let parent = parents[value], parent != value { value = parent }
-            return value
-        }
-        for file in files {
-            let node = identity(file)
-            if parents[node] == nil { parents[node] = node }
-            if let meta = metadata[file.url.path], !meta.isSubagent, let parent = meta.forkedFromId {
-                if parents[parent] == nil { parents[parent] = parent }
-                let left = representative(node), right = representative(parent)
-                if left != right { parents[left] = right }
-            }
-        }
-        var groups: [String: [CodexRolloutFiles.File]] = [:]
-        var order: [String] = []
-        for file in files {
-            let key = representative(identity(file))
-            if groups[key] == nil { order.append(key) }
-            groups[key, default: []].append(file)
-        }
-        // Input ordering is retained, so the existing parent-before-fork calculation is unchanged.
-        return order.compactMap { groups[$0] }
-    }
-
-    private func readGroup(_ files: [CodexRolloutFiles.File], metadata: [String: SessionMeta],
-                           threadNames: [String: String], migrating: Bool) async throws -> [FileDailyRecord] {
-        // Stage migration removals instead of deleting confirmed history before a cancellable scan.
-        let existingNames = Set(files.map { $0.url.lastPathComponent })
-        let prefix = sessionsDir.path + "/"
-        var removals: [String] = []
-        if migrating {
-            removals = await cache.allEntries().compactMap { entry in
-                guard entry.filePath.hasPrefix(prefix), !entry.filePath.hasPrefix(prefix + ".usagebar-") else { return nil }
-                let path = entry.filePath.hasSuffix("#fork") ? String(entry.filePath.dropLast(5)) : entry.filePath
-                return existingNames.contains((path as NSString).lastPathComponent) ? entry.filePath : nil
-            }
-        }
-
         var sessionFinal: [String: CodexUsage] = [:]   // session id → 历史最大累计（fork 基线用）
+        // 这轮没读成的对话（session id）。从它分叉出来的对话不能拿它上次的数当基线，更不能按全量算
+        // （原对话复制进来的那段会被当成新用量）：一律沿用上次的数，没有上次就这轮先不算，等原对话读得了再算回来。
+        // 分叉的分叉同理，所以没算成的分叉也记进来。
+        var unreadable: Set<String> = []
         var allRecords: [FileDailyRecord] = []
-        var stagedEntries: [FileCacheEntry] = []
-        var sourceSnapshots: [(URL, ScanFileSnapshot)] = []
 
         for file in files {
             try ScanContext.checkCancellation()
             let url = file.url
-            let key = file.ledgerKey   // 归档前后同一个 key（见 CodexRolloutFiles）
-            let snapshot = try ScanFileSnapshot.capture(at: url)
-            sourceSnapshots.append((url, snapshot))
-            let meta = try readFirstSessionMeta(url: url)
-            guard meta == metadata[url.path] else { throw ScanFailure.sourceChanged }
+            let key = file.ledgerKey   // 归档前后、压缩前后同一个 key（见 CodexRolloutFiles）
+            let meta = await detailScanner.sessionMeta(url: url)
+            // 文件头坏了也要认得出是哪个对话（Codex 的文件名里带对话 id），不然它的分叉会被当成独立对话
+            let ownId = meta.flatMap { $0.ownId.isEmpty ? nil : $0.ownId }
+                ?? CodexRolloutFiles.sessionId(fileName: url.lastPathComponent) ?? url.path
 
             // —— baseline 决策（优先级：subagent 短路 > fork 信号1 > 默认0）——
-            var baseline = CodexUsage.zero
-            if let meta, !meta.isSubagent, let parent = meta.forkedFromId {
-                baseline = sessionFinal[parent] ?? .zero   // 父缺失 → 0 → 按全量算（自愈）
-            }
+            // 是不是分叉看 `forked_from_id`，**不看找没找到原对话**：以前原对话文件不在时把分叉对话当普通对话
+            // 按全量算，原对话复制进来的那段用量又算一遍（2026-09-17 实测主列表虚高 2,200）。
+            var forkParent: String? = nil
+            if let meta, !meta.isSubagent, let parent = meta.forkedFromId { forkParent = parent }
 
-            let isFork = baseline.total > 0
-            let records: [FileDailyRecord]
+            let entry: FileCacheEntry
             let fileFinal: CodexUsage
-
-            if !migrating, !isFork,
-               let entry = await cache.lookup(filePath: key, mtime: snapshot.mtime, size: snapshot.size) {
-                // 非 fork 缓存命中：baseline 恒 0 → 用 Σtoken / Σcached 近似历史最大累计
-                // （计数器重启过的文件会略大于真值——基线偏大只会让 fork 少算，是保守方向）。
-                records = entry.records
-                fileFinal = CodexUsage(input: entry.records.reduce(0) { $0 + $1.token },
-                                       cached: entry.records.reduce(0) { $0 + $1.cachedToken })
-            } else {
-                let parseBegan = ProcessInfo.processInfo.systemUptime
-                let events: [CodexTokenEvent]
-                if sharesFileParsing { events = try await detailScanner.mainEvents(url: url) }
-                else { events = try parseRawEvents(url: url, useCheckpoint: true) }
-                onTiming?("main_parse", ProcessInfo.processInfo.systemUptime - parseBegan)
-                try ScanContext.checkCancellation()
-                ScanContext.current?.setStage(.aggregating)
-                let aggregateBegan = ProcessInfo.processInfo.systemUptime
-                let (daily, cachedDaily, maxTotal) = Self.computeDaily(events: events, baseline: baseline)
-                onTiming?("main_aggregation", ProcessInfo.processInfo.systemUptime - aggregateBegan)
-                records = daily.map { FileDailyRecord(provider: id, date: $0.key, token: $0.value, cachedToken: cachedDaily[$0.key] ?? 0) }
-                fileFinal = maxTotal
-                try snapshot.verifyUnchanged(at: url)
-                do {
-                    if !isFork {
-                        // 非 fork：正常按 (mtime,size) 缓存，下轮可命中跳过解析。
-                        // 先删同一文件的 fork 身份条目：父会话消失后它从 fork 变回普通文件，两条并存就算两遍。
-                        removals.append(key + "#fork")
-                        stagedEntries.append(FileCacheEntry(filePath: key, mtime: snapshot.mtime,
-                                                            size: snapshot.size, records: records))
-                    } else {
-                        // ⚠️ **fork 文件也必须写账本**（v0.3.33 修）。
-                        //
-                        // 老行为是「fork 一律不写」——理由是它的 records 依赖跨文件 baseline、父会话增长后会失效。
-                        // 但主列表是从 `FileMtimeCache.allEntries()` 聚合的**持久账本**，不写 = 这些 fork 会话的
-                        // 用量在主列表里**根本不存在**。本机实测：8-11 一个 fork 会话的 87 万 token 就这么丢了
-                        // （列表 18.0M vs 详情 18.9M，正是 issue #8 那类「两个数字打架」，只是方向相反）。
-                        //
-                        // 修法：写一个**合成 key**（真实路径 + 后缀），且 `mtime` 用当前时刻、`size` 用记录数——
-                        // 这样它**永远不会被 `lookup` 命中**（下一轮 fork 分支压根不查缓存），每轮都以最新
-                        // baseline 重算并覆盖同一条，既不会失效也不会重复累加。
-                        //
-                        // 先删同一文件的普通身份条目：父会话后出现（例如 v0.3.40 起能扫到被归档的父会话）时，
-                        // 它从普通文件变成 fork，旧的「按全量算」那条若留着就会和这条一起算两遍。
-                        removals.append(key)
-                        stagedEntries.append(FileCacheEntry(filePath: key + "#fork", mtime: Date(),
-                                                            size: records.count, records: records))
-                    }
+            var notRead = false   // 这个文件这轮没算成（自己读不了，或原对话读不了）
+            if let parent = forkParent {
+                // fork：账本 key 加后缀、mtime 用当前时刻 → 永远不命中缓存，每轮按最新基线重算并覆盖同一条
+                // （解析结果留在内存里，重算只是差分，不重读文件）。
+                var computed: (FileCacheEntry, CodexUsage)?
+                if unreadable.contains(parent) {
+                    notRead = true
+                } else if let baseline = sessionFinal[parent] {
+                    computed = try await computeEntry(url: url, ledgerKey: key, baseline: baseline, fork: true,
+                                                      threadNames: threadNames)
+                    notRead = computed == nil
                 }
+                if let computed {
+                    (entry, fileFinal) = computed
+                } else if let previous = await cache.entry(forPath: key + "#fork") {
+                    // 原对话找不到、原对话这轮读不了，或这个文件自己这次读不了：沿用上次按基线算好的数
+                    (entry, fileFinal) = (await retitled(previous, threadNames: threadNames), Self.approximateFinal(previous))
+                } else if !notRead, let full = try await computeEntry(url: url, ledgerKey: key, baseline: .zero,
+                                                                      fork: true, threadNames: threadNames) {
+                    // 从来没见过原对话：只能按全量算（保守起见，原对话之后出现会按基线重算回来）
+                    (entry, fileFinal) = full
+                } else {
+                    unreadable.insert(ownId)
+                    continue
+                }
+            } else if let m = FileMetadata.read(at: url.path),
+                      let hit = await cache.lookup(filePath: key, mtime: m.mtime, size: m.size),
+                      hit.records.isEmpty || !hit.details.isEmpty {
+                // 非 fork 缓存命中（0.3.47 及以前写的条目没有明细 → 不算命中，重读一次补上）。
+                // baseline 恒 0 → 用 Σtoken / Σcached 近似历史最大累计
+                // （计数器重启过的文件会略大于真值——基线偏大只会让 fork 少算，是保守方向）。
+                (entry, fileFinal) = (await retitled(hit, threadNames: threadNames), Self.approximateFinal(hit))
+            } else if let computed = try await computeEntry(url: url, ledgerKey: key, baseline: .zero, fork: false,
+                                                            threadNames: threadNames) {
+                (entry, fileFinal) = computed
+            } else if let previous = await cache.entry(forPath: key) {
+                notRead = true
+                (entry, fileFinal) = (await retitled(previous, threadNames: threadNames),
+                                      Self.approximateFinal(previous))   // 这次读不了：保留上次的数
+            } else {
+                unreadable.insert(ownId)
+                continue
             }
 
+            if notRead { unreadable.insert(ownId) }
             if let meta, !meta.ownId.isEmpty {
                 sessionFinal[meta.ownId] = (sessionFinal[meta.ownId] ?? .zero).componentMax(fileFinal)
             }
-            allRecords.append(contentsOf: records)
+            allRecords.append(contentsOf: entry.records)
         }
 
-        let detailsBegan = ProcessInfo.processInfo.systemUptime
-        let details = try await detailScanner.allDetails(providerId: id, files: files.map(\.url),
-                                                        threadNames: threadNames)
-        onTiming?("details", ProcessInfo.processInfo.systemUptime - detailsBegan)
-        let commitBegan = ProcessInfo.processInfo.systemUptime
-        var replacedSessions = Set(files.map { file in
-            let ownId = metadata[file.url.path]?.ownId ?? ""
-            return ownId.isEmpty ? file.url.path : ownId
-        })
-        replacedSessions.formUnion(details.map(\.sessionId))
-        let detailKey = sessionsDir.appendingPathComponent(".usagebar-detail-ledger").path
-        let previousDetails = await cache.entry(forPath: detailKey)?.details ?? []
-        // Keep failed/unvisited groups' confirmed details alongside their unchanged main totals.
-        let mergedDetails = previousDetails.filter { !replacedSessions.contains($0.sessionId) } + details
-        stagedEntries.append(FileCacheEntry(filePath: detailKey, mtime: Date(), size: mergedDetails.count,
-                                            records: [], details: mergedDetails))
+        if migrating {
+            await Self.markLedgerMigrated(cache: cache, sessionsDir: sessionsDir)
+        }
+        return allRecords
+    }
 
-        // Main totals and this group's detail replacement share one transaction.
-        for (url, snapshot) in sourceSnapshots { try snapshot.verifyUnchanged(at: url) }
-        try ScanContext.checkCancellation()
-        guard await cache.storeBatch(stagedEntries, removing: removals) else {
+    /// 读一个文件、算出明细，主列表的数直接由明细汇总，存进同一条账本（v0.3.48）。
+    /// 读不了返回 nil（调用方保留上次的数），并在本次读取里记一条提醒；用户停止读取则照常抛出。
+    ///
+    /// ⚠️ **fork 文件也必须写账本**（v0.3.33 修）：主列表从持久账本聚合，不写 = 这些 fork 会话的用量
+    /// 在主列表里根本不存在（本机 8-11 一个 fork 会话的 87 万 token 就这么丢过）。fork 用合成 key
+    /// （真实路径 + `#fork`），`mtime` 用当前时刻、`size` 用记录数——永远不命中 `lookup`，每轮按最新基线覆盖同一条。
+    /// 写之前删掉同一文件另一种身份的条目，两条并存就算两遍。
+    private func computeEntry(url: URL, ledgerKey: String, baseline: CodexUsage, fork: Bool,
+                              threadNames: [String: String]) async throws -> (FileCacheEntry, CodexUsage)? {
+        guard let m = FileMetadata.read(at: url.path) else { return nil }
+        let parsed: (details: [FileDetailRecord], maxTotal: CodexUsage)
+        do {
+            parsed = try await detailScanner.fileDetails(url: url, sessionKey: ledgerKey, baseline: baseline,
+                                                         providerId: id, threadNames: threadNames,
+                                                         keepInMemory: fork)
+        } catch {
             try ScanContext.checkCancellation()
-            throw ScanContext.current?.snapshot().failure ?? ScanFailure.readFailed
+            ScanContext.current?.discardFailedUnit(asWarning: ScanFailure.classify(error))
+            return nil
+        }
+        let records = Self.dailyRecords(from: parsed.details, provider: id)
+        let entry = fork
+            ? FileCacheEntry(filePath: ledgerKey + "#fork", mtime: Date(), size: records.count,
+                             records: records, details: parsed.details)
+            : FileCacheEntry(filePath: ledgerKey, mtime: m.mtime, size: m.size,
+                             records: records, details: parsed.details)
+        await cache.removeEntry(forPath: fork ? ledgerKey : ledgerKey + "#fork")
+        guard await cache.store(entry) else {
+            // 账本拒收只有两种情况：用户停止了读取（照常抛出），或本次读取已判为不可信（不入账、保留上次的数）
+            try ScanContext.checkCancellation()
+            return nil
         }
         ScanContext.current?.committedUnit()
-        onTiming?("commit", ProcessInfo.processInfo.systemUptime - commitBegan)
-        return allRecords
+        return (entry, parsed.maxTotal)
+    }
+
+    /// 侧栏改名只追加 `~/.codex/session_index.jsonl`、不动对话文件（2026-09-17 本机 82 个对话 8 个改过名）：
+    /// 直接复用的账本条目标题会停在旧名字。每轮按侧栏现在的标题核对一遍，变了只改写标题，不重读文件。
+    private func retitled(_ entry: FileCacheEntry, threadNames: [String: String]) async -> FileCacheEntry {
+        var changed = false
+        let details = entry.details.map { d -> FileDetailRecord in
+            guard let name = threadNames[d.sessionId], name != d.title else { return d }
+            changed = true
+            return d.retitled(name)
+        }
+        guard changed else { return entry }
+        let updated = FileCacheEntry(filePath: entry.filePath, mtime: entry.mtime, size: entry.size,
+                                     records: entry.records, details: details)
+        await cache.store(updated)
+        return updated
+    }
+
+    /// 主列表的数 = 明细按日汇总（与 Claude Code 同一做法，两边永远对得上）
+    static func dailyRecords(from details: [FileDetailRecord], provider: String) -> [FileDailyRecord] {
+        var token: [String: Int] = [:]
+        var cached: [String: Int] = [:]
+        for d in details {
+            token[d.date, default: 0] += d.tokens.total
+            cached[d.date, default: 0] += d.tokens.cacheRead
+        }
+        return token.keys.sorted().map {
+            FileDailyRecord(provider: provider, date: $0, token: token[$0] ?? 0, cachedToken: cached[$0] ?? 0)
+        }
+    }
+
+    /// 账本里的数近似一个文件的历史最大累计（给后面的分叉对话当基线）
+    private static func approximateFinal(_ entry: FileCacheEntry) -> CodexUsage {
+        CodexUsage(input: entry.records.reduce(0) { $0 + $1.token },
+                   cached: entry.records.reduce(0) { $0 + $1.cachedToken })
+    }
+
+    /// 0.3.33～0.3.47 的合成明细条目（全部明细一整条、每轮覆盖），0.3.48 起不再写、见到就删
+    static func legacyDetailLedgerPath(sessionsDir: URL) -> String {
+        sessionsDir.appendingPathComponent(".usagebar-detail-ledger").path
     }
 }
