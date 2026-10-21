@@ -146,16 +146,15 @@ final class ProviderReadSafetyTests: XCTestCase {
         }
     }
 
-    func testSQLiteSnapshotRejectsSourceChangedAfterReading() throws {
+    /// 读完之后库又被写了：不算失败（账本按读之前的状态入账），下一轮状态对不上自然重读（0.3.49）
+    func testSQLiteSourceChangedAfterReadingIsPickedUpNextRound() throws {
         let path = try database("CREATE TABLE fixture (value INTEGER)")
         let snapshot = try UsageSQLite.Snapshot.capture(path: path)
         let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
         try handle.seekToEnd()
         try handle.write(contentsOf: Data([0]))
         try handle.close()
-        XCTAssertThrowsError(try snapshot.verifyUnchanged(path: path)) {
-            XCTAssertEqual(ScanFailure.classify($0), .sourceChanged)
-        }
+        XCTAssertNotEqual(try UsageSQLite.Snapshot.capture(path: path), snapshot)
     }
 
     private func segment(at root: URL, session: String, request: String, input: Int = 10) throws -> URL {

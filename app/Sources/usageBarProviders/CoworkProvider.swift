@@ -41,6 +41,8 @@ public struct CoworkProvider: UsageProvider {
         var allRecords: [FileDailyRecord] = []
         for url in jsonlFiles {
             try ScanContext.checkCancellation()
+            // 一个文件读不了只跳过它（上次的数留在账本里），见 `ScanContext.skipUnreadableFile`
+            do {
             let path = url.path
             let meta = try ScanFileSnapshot.capture(at: url)
 
@@ -57,7 +59,6 @@ public struct CoworkProvider: UsageProvider {
             let details = try ClaudeDetailScanner.detailRecords(
                 url: url, providerId: "cowork", attachSource: false)
             let records = ClaudeDetailScanner.dailyRecords(from: details, provider: "cowork")
-            try meta.verifyUnchanged(at: url)
             try ScanContext.checkCancellation()
             let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size,
                                        records: records, details: details)
@@ -66,6 +67,9 @@ public struct CoworkProvider: UsageProvider {
                 throw ScanFailure.readFailed
             }
             allRecords.append(contentsOf: records)
+            } catch {
+                try ScanContext.skipUnreadableFile(error)
+            }
         }
 
         return allRecords

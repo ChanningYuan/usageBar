@@ -127,7 +127,6 @@ actor QoderCliSegmentStore {
                 entry = try CacheEntry(mtime: fileMeta.mtime, size: fileMeta.size,
                                    events: QwenWorkSegmentParser.parseFile(url: url),
                                    projectRoot: QoderCliSegmentSource.projectRoot(in: url))
-                try fileMeta.verifyUnchanged(at: url)
                 try checkpoints.save(entry, kind: "qoder-segments", source: url, snapshot: fileMeta, version: 2)
                 cache[path] = entry
             }

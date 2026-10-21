@@ -56,6 +56,8 @@ public actor ClaudeJsonlScanner {
         var allRecords: [FileDailyRecord] = []
         for url in jsonlFiles {
             try ScanContext.checkCancellation()
+            // 一个文件读不了只跳过它（上次的数留在账本里），见 `ScanContext.skipUnreadableFile`
+            do {
             let path = url.path
             let meta = try ScanFileSnapshot.capture(at: url)
 
@@ -74,7 +76,6 @@ public actor ClaudeJsonlScanner {
             let details = try ClaudeDetailScanner.detailRecords(
                 url: url, providerId: "claude-code", attachSource: true)
             let records = ClaudeDetailScanner.dailyRecords(from: details, provider: "claude-code")
-            try meta.verifyUnchanged(at: url)
             try ScanContext.checkCancellation()
             let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size,
                                        records: records, details: details)
@@ -83,6 +84,9 @@ public actor ClaudeJsonlScanner {
                 throw ScanFailure.readFailed
             }
             allRecords.append(contentsOf: records)
+            } catch {
+                try ScanContext.skipUnreadableFile(error)
+            }
         }
 
         return allRecords

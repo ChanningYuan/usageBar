@@ -139,6 +139,8 @@ actor QwenWorkEventStore {
         for url in try QwenWorkSegmentParser.files(under: root).sorted(by: { $0.path < $1.path }) {
             try ScanContext.checkCancellation()
             let path = url.path
+            // 一个 segment 读不了：跳过它、用上次读到的事件（账本里每个请求一条，上次的数本来就留着）
+            do {
             let meta = try ScanFileSnapshot.capture(at: url)
             if let cached = cache[path],
                cached.mtime == meta.mtime, cached.size == meta.size {
@@ -153,11 +155,14 @@ actor QwenWorkEventStore {
                 parsed = saved
             } else {
                 parsed = try QwenWorkSegmentParser.parseFile(url: url)
-                try meta.verifyUnchanged(at: url)
                 try checkpoints.save(parsed, kind: "qwen-segments", source: url, snapshot: meta, version: 2)
             }
             cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, events: parsed)
             combined.append(contentsOf: parsed)
+            } catch {
+                try ScanContext.skipUnreadableFile(error)
+                combined.append(contentsOf: cache[path]?.events ?? [])
+            }
         }
 
         var seen = Set<String>()

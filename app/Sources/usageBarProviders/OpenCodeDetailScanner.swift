@@ -117,7 +117,6 @@ public actor OpenCodeDetailScanner {
         }
 
         let (messages, sessions) = try OpenCodeDB.load(dbPath: path)
-        try meta.verifyUnchanged(path: path)
         cache = CacheSnapshot(snapshot: meta, messages: messages, sessions: sessions)
         return (messages, sessions)
     }

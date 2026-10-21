@@ -85,7 +85,6 @@ public actor WorkBuddyDetailScanner {
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             } else {
                 fp = try Self.parse(url: url)
-                try meta.verifyUnchanged(at: url)
                 try checkpoints.save(fp, kind: "workbuddy-details", source: url, snapshot: meta, version: 2)
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             }
@@ -123,7 +122,6 @@ public actor WorkBuddyDetailScanner {
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             } else {
                 fp = try Self.parse(url: url)
-                try meta.verifyUnchanged(at: url)
                 try checkpoints.save(fp, kind: "workbuddy-details", source: url, snapshot: meta, version: 2)
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             }

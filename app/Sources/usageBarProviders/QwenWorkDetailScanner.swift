@@ -233,16 +233,7 @@ public actor QwenWorkDetailScanner {
     ) async throws -> ProviderDetail {
         let events = try await QwenWorkEventStore.shared.events(under: sessionsRoot)
         let creditHistory = await billingStore.cachedHistory()
-        var metas = try loadTranscriptMetas()
-        for (sessionId, databaseMeta) in try loadDatabaseMetas() {
-            try ScanContext.checkCancellation()
-            if var current = metas[sessionId] {
-                current.merge(databaseMeta)
-                metas[sessionId] = current
-            } else {
-                metas[sessionId] = databaseMeta
-            }
-        }
+        let metas = try titleMetas()
         return Self.compose(
             events: events,
             // 网页线不可用（精确模式关 / 令牌过期）时**照样显示缓存的流水**，但 costAvailable=false + costSyncedAt
@@ -270,16 +261,7 @@ public actor QwenWorkDetailScanner {
     /// 给定请求事件逐条出明细，**与入参顺序一一对应**（v0.3.41）。
     /// 主行把每个请求的明细和主列表数存进同一条账本记录，千问办公清理旧日志后明细也还在。
     func detailRecords(for events: [QwenWorkUsageEvent]) throws -> [FileDetailRecord] {
-        var metas = try loadTranscriptMetas()
-        for (sessionId, databaseMeta) in try loadDatabaseMetas() {
-            try ScanContext.checkCancellation()
-            if var current = metas[sessionId] {
-                current.merge(databaseMeta)
-                metas[sessionId] = current
-            } else {
-                metas[sessionId] = databaseMeta
-            }
-        }
+        let metas = try titleMetas()
         return try events.map { e in
             try ScanContext.checkCancellation()
             return FileDetailRecord(provider: "qwen-work", date: e.date, sessionId: e.sessionId,
@@ -442,6 +424,50 @@ public actor QwenWorkDetailScanner {
         return result
     }
 
+    // MARK: - 会话标题
+
+    /// 会话标题只是附加信息：读不了就沿用上次读到的（没有就先空着），记一条提醒，用量照常入账。
+    /// 0.3.49 验收前的版本让标题读不了拖垮整个千问办公的读取（10-16 实测：千问办公没开时 agents.db 打不开）。
+    private func titleMetas() throws -> [String: QwenWorkSessionMeta] {
+        var metas: [String: QwenWorkSessionMeta]
+        do { metas = try loadTranscriptMetas() }
+        catch {
+            try ScanContext.skipUnreadableFile(error)
+            metas = Self.merged(transcriptCache.values.map(\.metas))
+        }
+        let database: [String: QwenWorkSessionMeta]
+        do { database = try loadDatabaseMetas() }
+        catch {
+            try ScanContext.skipUnreadableFile(error)
+            database = databaseCache?.metas ?? [:]
+        }
+        for (sessionId, databaseMeta) in database {
+            try ScanContext.checkCancellation()
+            if var current = metas[sessionId] {
+                current.merge(databaseMeta)
+                metas[sessionId] = current
+            } else {
+                metas[sessionId] = databaseMeta
+            }
+        }
+        return metas
+    }
+
+    private static func merged(_ parts: [[String: QwenWorkSessionMeta]]) -> [String: QwenWorkSessionMeta] {
+        var result: [String: QwenWorkSessionMeta] = [:]
+        for part in parts {
+            for (sessionId, meta) in part {
+                if var current = result[sessionId] {
+                    current.merge(meta)
+                    result[sessionId] = current
+                } else {
+                    result[sessionId] = meta
+                }
+            }
+        }
+        return result
+    }
+
     // MARK: - 会话标题：transcript fallback
 
     private func loadTranscriptMetas() throws -> [String: QwenWorkSessionMeta] {
@@ -451,25 +477,12 @@ public actor QwenWorkDetailScanner {
         for url in files {
             try ScanContext.checkCancellation()
             let path = url.path
-            let fileMeta = try ScanFileSnapshot.capture(at: url)
+            // 一个文件读不了：用它上次的标题，别的文件照常读
             let parsed: [String: QwenWorkSessionMeta]
-            if let cached = transcriptCache[path],
-               cached.mtime == fileMeta.mtime, cached.size == fileMeta.size {
-                parsed = cached.metas
-                ScanContext.current?.cacheHit()
-            } else if let saved = try checkpoints.load(kind: "qwen-transcript-meta", source: url,
-                                                       snapshot: fileMeta, version: 1,
-                                                       as: [String: QwenWorkSessionMeta].self) {
-                parsed = saved
-                transcriptCache[path] = MetaCacheEntry(mtime: fileMeta.mtime, size: fileMeta.size, metas: parsed)
-            } else {
-                parsed = try Self.parseTranscriptMeta(url: url)
-                try fileMeta.verifyUnchanged(at: url)
-                try checkpoints.save(parsed, kind: "qwen-transcript-meta", source: url,
-                                     snapshot: fileMeta, version: 1)
-                transcriptCache[path] = MetaCacheEntry(
-                    mtime: fileMeta.mtime, size: fileMeta.size, metas: parsed
-                )
+            do { parsed = try transcriptMeta(url: url) }
+            catch {
+                try ScanContext.skipUnreadableFile(error)
+                parsed = transcriptCache[path]?.metas ?? [:]
             }
 
             for (sessionId, meta) in parsed {
@@ -482,6 +495,27 @@ public actor QwenWorkDetailScanner {
             }
         }
         return result
+    }
+
+    private func transcriptMeta(url: URL) throws -> [String: QwenWorkSessionMeta] {
+        let path = url.path
+        let fileMeta = try ScanFileSnapshot.capture(at: url)
+        if let cached = transcriptCache[path],
+           cached.mtime == fileMeta.mtime, cached.size == fileMeta.size {
+            ScanContext.current?.cacheHit()
+            return cached.metas
+        }
+        if let saved = try checkpoints.load(kind: "qwen-transcript-meta", source: url,
+                                            snapshot: fileMeta, version: 1,
+                                            as: [String: QwenWorkSessionMeta].self) {
+            transcriptCache[path] = MetaCacheEntry(mtime: fileMeta.mtime, size: fileMeta.size, metas: saved)
+            return saved
+        }
+        let parsed = try Self.parseTranscriptMeta(url: url)
+        try checkpoints.save(parsed, kind: "qwen-transcript-meta", source: url,
+                             snapshot: fileMeta, version: 1)
+        transcriptCache[path] = MetaCacheEntry(mtime: fileMeta.mtime, size: fileMeta.size, metas: parsed)
+        return parsed
     }
 
     static func parseTranscriptMeta(url: URL) throws -> [String: QwenWorkSessionMeta] {
@@ -555,7 +589,6 @@ public actor QwenWorkDetailScanner {
             return cached.metas
         }
         let parsed = try Self.queryDatabaseMetas(path: databasePath)
-        try meta.verifyUnchanged(path: databasePath)
         databaseCache = MetaCacheEntry(mtime: meta.mtime, size: meta.size, metas: parsed)
         return parsed
     }

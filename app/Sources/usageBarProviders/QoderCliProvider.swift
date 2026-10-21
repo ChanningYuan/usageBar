@@ -90,6 +90,9 @@ public struct QoderCliProvider: UsageProvider {
         var persistedSessions = Set<String>()      // 有 transcript 的会话（v0.3.35 的计量判据）
         var projectsDirReadable = false
         if FileManager.default.fileExists(atPath: projectsDir.path) {
+            // ⚠️ 这里**不**像 Claude Code 那样「一个文件读不了就跳过它」：源② 靠这里收的 request_id 去重，
+            // 某个 transcript 读不了就拿不到它的 request_id，源② 会把同一批请求再算一遍。
+            // 所以任何一个读不了，本轮整个 Qoder CLI 不入账、保留上次的数（0.3.49）。
             let jsonlFiles = try JSONLReader.findFiles(under: projectsDir) { $0.pathExtension == "jsonl" }
             projectsDirReadable = !jsonlFiles.isEmpty
             for url in jsonlFiles {
@@ -111,7 +114,6 @@ public struct QoderCliProvider: UsageProvider {
                     index = saved
                 } else {
                     index = try ClaudeDetailScanner.index(url: url)
-                    try meta.verifyUnchanged(at: url)
                     try checkpoints.save(index, kind: "qoder-cli-index", source: url, snapshot: meta, version: 1)
                 }
                 seenRequestIds.formUnion(index.requestIds)
@@ -129,7 +131,6 @@ public struct QoderCliProvider: UsageProvider {
                     url: url, providerId: "qoder-cli", attachSource: false)
                 let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size,
                                            records: records, details: details)
-                try meta.verifyUnchanged(at: url)
                 try ScanContext.checkCancellation()
                 await cache.store(entry)
                 allRecords.append(contentsOf: records)

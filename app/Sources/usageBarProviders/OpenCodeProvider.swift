@@ -188,7 +188,6 @@ public struct OpenCodeProvider: UsageProvider {
             records = OpenCodeDB.dailyRecords(from: try OpenCodeDB.load(dbPath: path).messages, providerId: id)
         }
         let details = try await OpenCodeDetailScanner.shared.allDetails()
-        try meta.verifyUnchanged(path: path)
         var entries = [FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)]
         entries.append(FileCacheEntry(
             filePath: "usagebar://detail-ledger/opencode", mtime: Date(), size: details.count,

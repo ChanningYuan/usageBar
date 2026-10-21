@@ -71,6 +71,16 @@ public final class ScanContext: @unchecked Sendable {
         self.onUpdate = onUpdate
     }
 
+    /// 同一来源里某一个文件（或某一项附加信息）这次读不了——没有读权限、读的时候被删了、压缩文件坏了：
+    /// 记一条提醒、跳过它，它在账本里上次的数原样保留，其余照常读完入账。用户停止读取照常抛出。
+    /// 0.3.49 验收前的版本让一个文件出错就整个来源判失败、后面的文件这一轮都不读。
+    public static func skipUnreadableFile(_ error: Error) throws {
+        try checkCancellation()
+        let failure = ScanFailure.classify(error)
+        if failure == .cancelled { throw error }
+        current?.discardFailedUnit(asWarning: failure)
+    }
+
     public static func checkCancellation() throws {
         if Task.isCancelled || current?.isCancellationRequested == true {
             current?.recordFailure(.cancelled)
@@ -120,12 +130,11 @@ public final class ScanContext: @unchecked Sendable {
         mutate { cacheHits += 1 }
     }
 
+    /// 文件中间有一行坏了：这一行跳过、记一条提醒，其余行照常入账（见 `JSONLReader.forEachLine`）。
+    /// 不拦入账——一行坏了就整份不入账，这份文件之后的用量就永远进不来。
     public func malformedLine() {
         mutate {
             malformedLines += 1
-            // Valid rows may still be inspected, but an incomplete file must never replace
-            // a previously confirmed ledger entry or become a resumable parse checkpoint.
-            currentReadFailed = true
             if !warnings.contains(.malformedData) { warnings.append(.malformedData) }
         }
     }

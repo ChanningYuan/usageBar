@@ -15,20 +15,37 @@ final class ScanReliabilityTests: XCTestCase {
                        records: [FileDailyRecord(provider: "test", date: "2026-10-03", token: value)])
     }
 
-    func testMalformedLineIsDiagnosedButProductionFileCannotCommitPartialRows() throws {
+    /// 中间一行坏了：跳过这一行、记一条提醒，其余行照常入账（0.3.49）。整份不入账的话，
+    /// 这个文件之后的用量永远进不来。
+    func testMalformedLineIsSkippedWithAWarningAndTheRestCommits() throws {
         let url = try temporaryDirectory().appendingPathComponent("sample.jsonl")
         try "{\"n\":1}\nnot-json\n{\"n\":2}\n".write(to: url, atomically: true, encoding: .utf8)
         let context = ScanContext(providerID: "test")
         var rows = 0
-        XCTAssertThrowsError(try ScanContext.$current.withValue(context) {
+        try ScanContext.$current.withValue(context) {
             try JSONLReader.forEachLine(at: url) { _ in rows += 1 }
-        }) { error in XCTAssertEqual(ScanFailure.classify(error), .malformedData) }
+        }
         XCTAssertEqual(rows, 2)
         XCTAssertEqual(context.snapshot().malformedLines, 1)
         XCTAssertEqual(context.snapshot().warnings, [.malformedData])
-        XCTAssertEqual(context.snapshot().failure, .malformedData)
-        XCTAssertEqual(context.snapshot().completedFiles, 0)
-        XCTAssertFalse(context.canCommitCurrentRead)
+        XCTAssertNil(context.snapshot().failure)
+        XCTAssertEqual(context.snapshot().completedFiles, 1)
+        XCTAssertTrue(context.canCommitCurrentRead)
+    }
+
+    /// 末尾没写完的半行（文件不以换行结尾）：工具正在写，静默跳过，不算坏行
+    func testUnterminatedLastLineIsNotReportedAsMalformed() throws {
+        let url = try temporaryDirectory().appendingPathComponent("sample.jsonl")
+        try "{\"n\":1}\n{\"n\":2,\"partial".write(to: url, atomically: true, encoding: .utf8)
+        let context = ScanContext(providerID: "test")
+        var rows = 0
+        try ScanContext.$current.withValue(context) {
+            try JSONLReader.forEachLine(at: url) { _ in rows += 1 }
+        }
+        XCTAssertEqual(rows, 1)
+        XCTAssertEqual(context.snapshot().malformedLines, 0)
+        XCTAssertTrue(context.snapshot().warnings.isEmpty)
+        XCTAssertTrue(context.canCommitCurrentRead)
     }
 
     func testStandaloneParserKeepsValidRowsWhenNoProductionScanContextIsPresent() throws {
@@ -39,16 +56,19 @@ final class ScanReliabilityTests: XCTestCase {
         XCTAssertEqual(rows, 2)
     }
 
-    func testProductionPrefilterCannotHideMalformedUnmatchedLine() throws {
+    /// 预筛挡掉的行不解析（0.3.48 的提速）：不含关键字的行坏没坏都不看，只有含关键字的坏行才记提醒
+    func testPrefilterParsesOnlyMatchingLines() throws {
         let url = try temporaryDirectory().appendingPathComponent("sample.jsonl")
-        try "{\"kind\":\"usage\",\"n\":1}\ntruncated-json\n".write(to: url, atomically: true, encoding: .utf8)
+        try "{\"kind\":\"usage\",\"n\":1}\ntruncated-json\n{\"kind\":\"usage\" broken\n"
+            .write(to: url, atomically: true, encoding: .utf8)
         let context = ScanContext(providerID: "test")
         var rows = 0
-        XCTAssertThrowsError(try ScanContext.$current.withValue(context) {
+        try ScanContext.$current.withValue(context) {
             try JSONLReader.forEachLine(at: url, lineNeedle: "usage") { _ in rows += 1 }
-        }) { error in XCTAssertEqual(ScanFailure.classify(error), .malformedData) }
+        }
         XCTAssertEqual(rows, 1)
-        XCTAssertFalse(context.canCommitCurrentRead)
+        XCTAssertEqual(context.snapshot().malformedLines, 1, "Only the matching broken line is diagnosed")
+        XCTAssertTrue(context.canCommitCurrentRead)
     }
 
     func testProductionPrefilterStillCallsOnlyMatchingValidRows() throws {
@@ -67,49 +87,53 @@ final class ScanReliabilityTests: XCTestCase {
         XCTAssertEqual(context.snapshot().completedFiles, 1)
     }
 
-    func testMalformedFileCannotReplaceHistoryOrSaveCheckpointButCompletedFileSurvives() async throws {
+    /// 有坏行的文件照常入账（坏行跳过、记提醒）；真读不了的文件不入账、账本里上次的数原样保留，
+    /// 也不影响同一来源里其他文件（0.3.49）
+    func testBadLineStillCommitsButUnreadableFileKeepsItsHistory() async throws {
         let root = try temporaryDirectory()
-        let goodSource = root.appendingPathComponent("complete.jsonl")
-        let badSource = root.appendingPathComponent("incomplete.jsonl")
+        let damaged = root.appendingPathComponent("damaged.jsonl")
+        let unreadable = root.appendingPathComponent("unreadable.jsonl")
         let checkpointDirectory = root.appendingPathComponent("checkpoints")
         let ledgerURL = root.appendingPathComponent("ledger.json")
-        try "{\"n\":1}\n".write(to: goodSource, atomically: true, encoding: .utf8)
-        try "{\"n\":2}\ntruncated-json\n".write(to: badSource, atomically: true, encoding: .utf8)
+        try "{\"n\":1}\nnot-json\n{\"n\":2}\n".write(to: damaged, atomically: true, encoding: .utf8)
+        try "{\"n\":3}\n".write(to: unreadable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: unreadable.path)
+        }
         let cache = FileMtimeCache(persistenceURL: ledgerURL)
-        let original = entry(badSource.path, value: 42)
+        let original = entry(unreadable.path, value: 42)
         await cache.store(original)
         let checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
-        let goodSnapshot = try ScanFileSnapshot.capture(at: goodSource)
-        let badSnapshot = try ScanFileSnapshot.capture(at: badSource)
+        let damagedSnapshot = try ScanFileSnapshot.capture(at: damaged)
         let context = ScanContext(providerID: "test")
         try await ScanContext.$current.withValue(context) {
-            try JSONLReader.forEachLine(at: goodSource) { _ in }
-            let stored = await cache.store(entry(goodSource.path, value: 1))
+            var rows = 0
+            try JSONLReader.forEachLine(at: damaged) { _ in rows += 1 }
+            XCTAssertEqual(rows, 2)
+            let stored = await cache.store(entry(damaged.path, value: rows))
             XCTAssertTrue(stored)
-            try checkpoints.save([1], kind: "test", source: goodSource, snapshot: goodSnapshot, version: 1)
+            try checkpoints.save([rows], kind: "test", source: damaged, snapshot: damagedSnapshot, version: 1)
             do {
-                try JSONLReader.forEachLine(at: badSource) { _ in }
-                XCTFail("Incomplete production input must report its failure before returning")
+                try JSONLReader.forEachLine(at: unreadable) { _ in }
+                XCTFail("An unreadable file must report its failure")
             } catch {
-                XCTAssertEqual(ScanFailure.classify(error), .malformedData)
+                XCTAssertEqual(ScanFailure.classify(error), .permissionDenied)
+                try ScanContext.skipUnreadableFile(error)
             }
-            let replaced = await cache.store(entry(badSource.path, value: 2))
-            XCTAssertFalse(replaced)
-            XCTAssertThrowsError(try checkpoints.save([2], kind: "test", source: badSource,
-                snapshot: badSnapshot, version: 1))
             let saved = await cache.saveToDisk()
             XCTAssertEqual(saved, .saved(2))
         }
+        XCTAssertNil(context.snapshot().failure)
+        XCTAssertEqual(Set(context.snapshot().warnings), [.malformedData, .permissionDenied])
         let restored = FileMtimeCache(persistenceURL: ledgerURL)
         await restored.loadFromDisk()
-        let preserved = await restored.entry(forPath: badSource.path)
-        let completed = await restored.entry(forPath: goodSource.path)
+        let preserved = await restored.entry(forPath: unreadable.path)
+        let completed = await restored.entry(forPath: damaged.path)
         XCTAssertEqual(preserved, original)
-        XCTAssertEqual(completed?.records.first?.token, 1)
-        XCTAssertEqual(try checkpoints.load(kind: "test", source: goodSource, snapshot: goodSnapshot,
-            version: 1, as: [Int].self), [1])
-        XCTAssertNil(try checkpoints.load(kind: "test", source: badSource, snapshot: badSnapshot,
-            version: 1, as: [Int].self))
+        XCTAssertEqual(completed?.records.first?.token, 2)
+        XCTAssertEqual(try checkpoints.load(kind: "test", source: damaged, snapshot: damagedSnapshot,
+            version: 1, as: [Int].self), [2])
     }
 
     func testCancellationStopsTheActualLineLoop() throws {
@@ -152,19 +176,27 @@ final class ScanReliabilityTests: XCTestCase {
         XCTAssertEqual(context.snapshot().completedFiles, 0)
     }
 
-    func testChangedFileCannotBeMarkedComplete() throws {
+    /// 读的过程中文件被写了（正在用的对话）：不算失败。调用方按读之前的修改时间和大小入账，
+    /// 下一轮状态对不上自然重读补上（0.3.49；之前每轮都判失败，正在用的对话数字一直不动）
+    func testFileWrittenDuringReadIsNotAFailureAndIsReadAgainNextRound() throws {
         let url = try temporaryDirectory().appendingPathComponent("sample.jsonl")
         try "{\"n\":1}\n".write(to: url, atomically: true, encoding: .utf8)
+        let before = try ScanFileSnapshot.capture(at: url)
         let context = ScanContext(providerID: "test")
-        XCTAssertThrowsError(try ScanContext.$current.withValue(context) {
+        var rows = 0
+        try ScanContext.$current.withValue(context) {
             try JSONLReader.forEachLine(at: url) { _ in
+                rows += 1
                 let handle = try FileHandle(forWritingTo: url)
                 defer { try? handle.close() }
                 try handle.seekToEnd()
                 try handle.write(contentsOf: Data("{\"n\":2}\n".utf8))
             }
-        }) { error in XCTAssertEqual(ScanFailure.classify(error), .sourceChanged) }
-        XCTAssertFalse(context.canCommitCurrentRead)
+        }
+        XCTAssertEqual(rows, 1, "The appended row belongs to the next round")
+        XCTAssertNil(context.snapshot().failure)
+        XCTAssertTrue(context.canCommitCurrentRead)
+        XCTAssertNotEqual(try ScanFileSnapshot.capture(at: url), before, "Next round sees a changed file")
     }
 
     func testMissingOptionalDirectoryAndCancelledEnumerationAreDifferent() throws {

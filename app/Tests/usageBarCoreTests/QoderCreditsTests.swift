@@ -388,7 +388,8 @@ final class QoderCreditsTests: XCTestCase {
         XCTAssertEqual(production.observations, parsed.observations)
     }
 
-    func testMalformedSubagentDoesNotReplaceConfirmedCreditObservations() async throws {
+    /// 有坏行的积分日志：坏行跳过、记提醒，好的观测照常入账；之前确认过的观测原样保留（0.3.49）
+    func testMalformedLineSkipsOnlyThatLineAndKeepsConfirmedObservations() async throws {
         let root = try workspace()
         let cache = FileMtimeCache()
         let source = try write([response("one", credits: 1.25)],
@@ -401,19 +402,20 @@ final class QoderCreditsTests: XCTestCase {
         damaged.append(Data("\ntruncated-json\n".utf8))
         try damaged.write(to: source)
         let context = ScanContext(providerID: "qoder-cli")
-        do {
-            try await ScanContext.$current.withValue(context) {
-                try await QoderCreditsReader.refresh(root: root, ledger: cache)
-            }
-            XCTFail("Malformed production credit input must not return a partial success")
-        } catch { XCTAssertEqual(ScanFailure.classify(error), .malformedData) }
-        let retained = await cache.entry(forPath: key)
-        XCTAssertEqual(retained, original)
+        try await ScanContext.$current.withValue(context) {
+            try await QoderCreditsReader.refresh(root: root, ledger: cache)
+        }
+        let stored = await cache.entry(forPath: key)
+        let updated = try XCTUnwrap(stored)
+        let before = try XCTUnwrap(original?.qoderCredits?.observations)
+        XCTAssertEqual(updated.qoderCredits?.observations.count, 2, "Confirmed observation kept, valid new one added")
+        XCTAssertTrue(before.allSatisfy { old in updated.qoderCredits?.observations.contains(old) == true })
         XCTAssertEqual(context.snapshot().malformedLines, 1)
-        XCTAssertFalse(context.canCommitCurrentRead)
+        XCTAssertEqual(context.snapshot().warnings, [.malformedData])
+        XCTAssertNil(context.snapshot().failure)
     }
 
-    func testMalformedTimestampCannotCommitPartialProductionCredits() throws {
+    func testMalformedTimestampSkipsOnlyThatRecordWithAWarning() throws {
         let root = try workspace()
         let source = try write([response("one"), response("bad", at: "invalid")],
                                to: "session-A.jsonl", under: root)
@@ -421,9 +423,11 @@ final class QoderCreditsTests: XCTestCase {
         XCTAssertEqual(standalone.observations.count, 1)
         XCTAssertEqual(standalone.malformedRecords, 1)
         let context = ScanContext(providerID: "qoder-cli")
-        XCTAssertThrowsError(try ScanContext.$current.withValue(context) {
+        let production = try ScanContext.$current.withValue(context) {
             try QoderCreditsReader.parse(url: source)
-        }) { error in XCTAssertEqual(ScanFailure.classify(error), .malformedData) }
-        XCTAssertFalse(context.canCommitCurrentRead)
+        }
+        XCTAssertEqual(production.observations, standalone.observations)
+        XCTAssertEqual(context.snapshot().warnings, [.malformedData])
+        XCTAssertTrue(context.canCommitCurrentRead)
     }
 }

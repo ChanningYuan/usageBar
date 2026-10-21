@@ -12,13 +12,17 @@ import CZstd
 /// ```
 public enum JSONLReader {
 
-    /// 逐行读 JSONL 文件，把每行 parse 成 `[String: Any]` 后回调。
-    /// 纯解析时跳过损坏行；生产扫描会在读完文件后报告不完整，禁止部分结果覆盖历史。
-    /// IO、源文件变动和停止请求必须向上传递。
+    /// 逐行读 JSONL 文件，把每行 parse 成 `[String: Any]` 后回调。IO 错误和停止读取照常抛出。
     ///
-    /// `lineNeedle`：字节级预筛子串（0709 spec R3）。非 nil 时，不匹配的行不进入业务回调。
-    /// 无 ScanContext 的纯解析可同时跳过 JSON 校验；生产扫描仍校验整份文件，以免把截断后
-    /// 丢失关键词的损坏行误认为无关内容。性能基线必须测生产上下文，不可只测纯解析。
+    /// ── 读的是别的工具正在写的日志（0.3.49 定的三条，见 CLAUDE.md「数据链路」）──
+    /// - **读的过程中文件被写了**：不算失败。调用方按读之前取的修改时间和大小入账，下一轮发现文件变了会重读补上。
+    ///   0.3.49 验收前的版本要求「读前读后完全一致才入账」：正在用的对话几乎每轮都在写，数字就一直不动。
+    /// - **中间有一行坏了**：跳过这一行、记一条提醒（`ScanContext.malformedLine`），其余照常入账。
+    ///   一行坏了就整份不入账的话，这份文件之后的用量永远进不来，比少算一行更糟。
+    /// - **末尾没写完的半行**（文件不以换行结尾）：工具正在写，静默跳过，下一轮重读时就完整了。
+    ///
+    /// `lineNeedle`：字节级预筛子串（0709 spec R3）。非 nil 时，行内**不含**该子串的行直接跳过
+    /// `Data` 拷贝 + JSON 解析——日志里 99% 是与计量无关的内容行，全量解析是首扫慢的主因之一。
     /// ⚠️ 判据必须满足「目标行必然包含该子串」：只允许误放行（内容里恰好含关键字 → 多解析一行，
     /// 由回调里的结构 guard 兜住，不影响口径），**绝不允许漏掉目标行**。对拍单测锁此不变量。
     public static func forEachLine(
@@ -27,17 +31,13 @@ public enum JSONLReader {
         body: (_ obj: [String: Any]) throws -> Void
     ) throws {
         let needle: [UInt8] = lineNeedle.map { Array($0.utf8) } ?? []
-        let validatesSkippedLines = ScanContext.current != nil
-        try forEachLineBytes(at: url) { line in
-            let matches = needle.isEmpty || (line.count >= needle.count && needle.withUnsafeBytes { np in
+        try forEachLineBytes(at: url) { line, unterminated in
+            guard needle.isEmpty || (line.count >= needle.count && needle.withUnsafeBytes { np in
                 memmem(line.baseAddress!, line.count, np.baseAddress!, needle.count) != nil
-            })
-            // A malformed usage record can lose its needle through truncation.
-            guard matches || validatesSkippedLines else { return }
-            let slice = Data(line)
-            if let obj = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
-                if matches { try body(obj) }
-            } else {
+            }) else { return }
+            if let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] {
+                try body(obj)
+            } else if !unterminated {
                 ScanContext.current?.malformedLine()
             }
         }
@@ -47,41 +47,18 @@ public enum JSONLReader {
     /// and a final line without LF are preserved for consumers with existing byte identities.
     /// Traversal does not build an array of every line before its first cancellation check.
     public static func forEachRawLine(at url: URL, body: (_ line: Data) throws -> Void) throws {
-        try forEachLineBytes(at: url) { line in try body(Data(line)) }
+        try forEachLineBytes(at: url) { line, _ in try body(Data(line)) }
     }
 
-    /// Decode every line once, with a lazy check against that same line's original bytes.
-    /// Two consumers can preserve different literal-prefilter semantics without decoding
-    /// the whole file twice. The byte predicate is valid only during this synchronous call.
-    public static func forEachDecodedLine(
-        at url: URL,
-        body: (_ obj: [String: Any], _ rawLineContains: (String) -> Bool) throws -> Void
-    ) throws {
-        try forEachLineBytes(at: url) { line in
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else {
-                ScanContext.current?.malformedLine()
-                return
-            }
-            try body(obj) { needle in
-                let bytes = Array(needle.utf8)
-                guard !bytes.isEmpty else { return true }
-                return line.count >= bytes.count && bytes.withUnsafeBytes { np in
-                    memmem(line.baseAddress!, line.count, np.baseAddress!, bytes.count) != nil
-                }
-            }
-        }
-    }
-
+    /// `unterminated`：这是文件末尾、后面没有换行的那一段（可能是工具还没写完的半行）。
     private static func forEachLineBytes(
         at url: URL,
-        body: (_ line: UnsafeRawBufferPointer) throws -> Void
+        body: (_ line: UnsafeRawBufferPointer, _ unterminated: Bool) throws -> Void
     ) throws {
         try ScanContext.checkCancellation()
         let context = ScanContext.current
         context?.beginFile()
-        let malformedBefore = context?.snapshot().malformedLines ?? 0
         do {
-        let before = try ScanFileSnapshot.capture(at: url)
         if url.pathExtension == "zst" {
             context?.setStage(.parsing)
             try forEachZstdLineBytes(at: url, context: context, body: body)
@@ -91,10 +68,10 @@ public enum JSONLReader {
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             let bytes = base.assumingMemoryBound(to: UInt8.self)
-            func handle(_ start: Int, _ len: Int) throws {
+            func handle(_ start: Int, _ len: Int, unterminated: Bool = false) throws {
                 try ScanContext.checkCancellation()
                 guard len > 0 else { return }
-                try body(UnsafeRawBufferPointer(start: base.advanced(by: start), count: len))
+                try body(UnsafeRawBufferPointer(start: base.advanced(by: start), count: len), unterminated)
             }
 
             var lineStart = 0
@@ -111,15 +88,10 @@ public enum JSONLReader {
                 }
             }
             // 尾行无换行
-            try handle(lineStart, data.count - lineStart)
+            try handle(lineStart, data.count - lineStart, unterminated: true)
             context?.processedBytes(data.count - reportedBytes)
         }
         }
-        try before.verifyUnchanged(at: url)
-        // Do not change standalone parser semantics. Production scans always carry a
-        // context; failing before returning prevents later files from resetting the
-        // current-file guard and accidentally committing a tainted combined result.
-        if let context, context.snapshot().malformedLines > malformedBefore { throw ScanFailure.malformedData }
         context?.finishedFile()
         } catch let stop as StopReading {
             throw stop   // 调用方读够了主动停，不算读取失败
@@ -140,7 +112,7 @@ public enum JSONLReader {
     /// 压缩后 474 MB、解压后 1.46 GB）。边解压边按行交出，不把整份解压结果放进内存；
     /// 预筛 / 解析 / 回调与未压缩文件完全一致（v0.3.48）。进度按读过的压缩字节算，与发现阶段的文件大小同一口径。
     private static func forEachZstdLineBytes(
-        at url: URL, context: ScanContext?, body: (_ line: UnsafeRawBufferPointer) throws -> Void
+        at url: URL, context: ScanContext?, body: (_ line: UnsafeRawBufferPointer, _ unterminated: Bool) throws -> Void
     ) throws {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
@@ -152,10 +124,10 @@ public enum JSONLReader {
         var searchFrom = 0          // pending 里已确认没有换行的前缀长度（长行跨很多块时不重复扫）
         var lastResult = 0          // 0 = 一帧刚好解完；非 0 = 帧还没完
 
-        func emit(_ line: ArraySlice<UInt8>) throws {
+        func emit(_ line: ArraySlice<UInt8>, unterminated: Bool = false) throws {
             try ScanContext.checkCancellation()
             guard !line.isEmpty else { return }
-            try line.withUnsafeBytes { try body($0) }
+            try line.withUnsafeBytes { try body($0, unterminated) }
         }
         /// 解一次，把新吐出的字节按换行切给回调；返回这次吐出了多少
         func decodeStep(_ input: inout ZSTD_inBuffer) throws -> Int {
@@ -196,7 +168,7 @@ public enum JSONLReader {
             guard try decodeStep(&input) > 0 else { break }
         }
         guard lastResult == 0 else { throw CorruptCompressedFile() }   // 文件在压缩途中被读到：这次不算
-        try emit(pending[...])                                         // 尾行无换行
+        try emit(pending[...], unterminated: true)                     // 尾行无换行
     }
 
     /// 对 glob 路径下所有 jsonl 文件逐行遍历。

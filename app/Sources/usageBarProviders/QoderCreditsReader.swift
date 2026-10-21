@@ -42,7 +42,6 @@ public enum QoderCreditsReader {
                 ScanContext.current?.recordFailure(ScanFailure.classify(error))
                 throw error
             }
-            try before.verifyUnchanged(at: url)
             guard await ledger.store(FileCacheEntry(filePath: key, mtime: meta.mtime, size: meta.size,
                                                     records: [], qoderCredits: parsed)) else {
                 try ScanContext.checkCancellation()

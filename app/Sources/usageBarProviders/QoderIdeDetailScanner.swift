@@ -115,7 +115,6 @@ public actor QoderIdeDetailScanner {
         let meta = try UsageSQLite.Snapshot.capture(path: path)
         if let c = cache, c.snapshot == meta { return c.rows }
         let rows = try Self.query(dbPath: path)
-        try meta.verifyUnchanged(path: path)
         cache = CacheEntry(snapshot: meta, rows: rows)
         return rows
     }

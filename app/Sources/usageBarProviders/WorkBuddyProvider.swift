@@ -39,12 +39,10 @@ public struct WorkBuddyProvider: UsageProvider {
 
         var allRecords: [FileDailyRecord] = []
         var entries: [FileCacheEntry] = []
-        var snapshots: [(URL, ScanFileSnapshot)] = []
         for url in jsonlFiles {
             try ScanContext.checkCancellation()
             let path = url.path
             let meta = try ScanFileSnapshot.capture(at: url)
-            snapshots.append((url, meta))
 
             if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size) {
                 allRecords.append(contentsOf: entry.records)
@@ -57,10 +55,8 @@ public struct WorkBuddyProvider: UsageProvider {
                 records = saved
             } else {
                 records = try parseFile(url: url)
-                try meta.verifyUnchanged(at: url)
                 try checkpoints.save(records, kind: "workbuddy-daily", source: url, snapshot: meta, version: 1)
             }
-            try meta.verifyUnchanged(at: url)
             let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)
             entries.append(entry)
             allRecords.append(contentsOf: records)
@@ -72,11 +68,9 @@ public struct WorkBuddyProvider: UsageProvider {
         // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的快路径也要写，
         // 否则第二轮起明细就不再更新（首扫时数据源没就绪的 provider 会永远空着）。
         let details = try await WorkBuddyDetailScanner.shared.allDetails(urls: jsonlFiles)
-        // 两遍读取都完成且源文件未变，才一次提交主列表与明细；停止/失败保留旧账。
-        for (url, snapshot) in snapshots {
-            try ScanContext.checkCancellation()
-            try snapshot.verifyUnchanged(at: url)
-        }
+        // 两遍读取都完成才一次提交主列表与明细；停止读取保留旧账。读的过程中文件被写了照常入账：
+        // 账本记的是读之前的修改时间和大小，下一轮发现变了会重读补上（见 `JSONLReader.forEachLine`）
+        try ScanContext.checkCancellation()
         entries.append(FileCacheEntry(
             filePath: "usagebar://detail-ledger/workbuddy", mtime: Date(), size: details.count,
             records: [], details: details))

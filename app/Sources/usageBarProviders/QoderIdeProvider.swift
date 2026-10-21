@@ -37,13 +37,6 @@ enum UsageSQLite {
                 ? try ScanFileSnapshot.capture(at: URL(fileURLWithPath: walPath)) : nil
             return Snapshot(database: database, wal: wal)
         }
-
-        func verifyUnchanged(path: String) throws {
-            guard self == (try Self.capture(path: path)) else {
-                ScanContext.current?.recordFailure(.sourceChanged)
-                throw ScanFailure.sourceChanged
-            }
-        }
     }
 
     private final class ProgressState {
@@ -212,7 +205,6 @@ public struct QoderIdeProvider: UsageProvider {
             records = try parseDB(path: path)
         }
         let details = try await QoderIdeDetailScanner.shared.allDetails()
-        try meta.verifyUnchanged(path: path)
         var entries = [FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)]
         entries.append(FileCacheEntry(
             filePath: "usagebar://detail-ledger/qoder-ide", mtime: Date(), size: details.count,

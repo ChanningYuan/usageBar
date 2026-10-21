@@ -91,7 +91,6 @@ public actor ClaudeDetailScanner {
                 fp = c.parse
             } else {
                 fp = try parse(url: url)
-                try meta.verifyUnchanged(at: url)
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             }
 
