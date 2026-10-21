@@ -15,7 +15,7 @@ public struct WorkBuddyRateLimitReader {
     private static let endpoint = "https://www.codebuddy.cn/v2/billing/meter/get-user-resource"
 
     private var authFile: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        UsageRuntime.sourceHomeDirectory
             .appendingPathComponent("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info")
     }
 

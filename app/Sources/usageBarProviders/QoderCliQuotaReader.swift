@@ -51,7 +51,7 @@ public struct QoderCliQuotaReader {
     /// 2026-08-28 本机实测：全部 20 个 run 合计 388 KB、最大单文件 60 KB，全扫也很便宜，不设限量。
     public func latestLoggedQuota(providerId: String = providerId) -> LoggedQuota? {
         let fm = FileManager.default
-        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".qoder/logs/runs")
+        let root = UsageRuntime.sourceHomeDirectory.appendingPathComponent(".qoder/logs/runs")
         guard let runs = try? fm.contentsOfDirectory(atPath: root.path) else { return nil }
         for run in runs.sorted(by: >) {
             let log = root.appendingPathComponent(run).appendingPathComponent("qodercli.log")
@@ -189,7 +189,7 @@ public struct QoderCliQuotaReader {
     /// 同目录多版本时取名字最大的（版本号字典序足够用）。
     static func binary() -> String? {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
+        let home = UsageRuntime.sourceHomeDirectory
         let fixed = ["\(home.path)/.npm-global/bin/qodercli",
                      "\(home.path)/.local/bin/qodercli",
                      "/opt/homebrew/bin/qodercli",

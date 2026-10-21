@@ -18,7 +18,7 @@ public struct CursorRateLimitReader {
     public static let providerId = "cursor"
 
     private var stateDbPath: String {
-        FileManager.default.homeDirectoryForCurrentUser
+        UsageRuntime.sourceHomeDirectory
             .appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
             .path
     }

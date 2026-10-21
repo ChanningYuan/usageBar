@@ -7,27 +7,24 @@ import usageBarCore
 public enum QoderCreditsReader {
     public static let ledgerPrefix = "usagebar://qoder-credits"
 
-    public static func refresh(root: URL, ledger: FileMtimeCache) async {
+    public static func refresh(root: URL, ledger: FileMtimeCache) async throws {
+        try ScanContext.checkCancellation()
         let root = root.resolvingSymlinksInPath()
         let fm = FileManager.default
         var status = QoderCreditFile(sourcePath: root.path)
         status.modelNames = modelNames(at: root.deletingLastPathComponent().appendingPathComponent(".auth/models"))
-        let enumeration = enumerate(root: root)
+        let enumeration = try enumerate(root: root)
         let files = enumeration.files
         status.unreadable = enumeration.failed
         let existing = Set(files.map(\.path))
         for url in files.sorted(by: { $0.path < $1.path }) {
+            try ScanContext.checkCancellation()
+            let before = try ScanFileSnapshot.capture(at: url)
             let key = ledgerPrefix + url.path
             let old = await ledger.entry(forPath: key)
-            guard let meta = FileMetadata.read(at: url.path) else {
-                var failed = old?.qoderCredits ?? QoderCreditFile(sourcePath: url.path)
-                failed.unreadable = true
-                await ledger.store(FileCacheEntry(filePath: key, mtime: .distantPast, size: -1,
-                                                   records: [], qoderCredits: failed))
-                continue
-            }
+            let meta = before
             // 积分可能同长度原地更新，不能沿用 token 缓存的 1 秒 mtime 容差。
-            if let hit = old, hit.mtime == meta.mtime, hit.size == meta.size,
+            if let hit = await ledger.lookup(filePath: key, mtime: meta.mtime, size: meta.size),
                let data = hit.qoderCredits, data.version == 1, !data.unreadable, !data.sourceMissing {
                 continue
             }
@@ -41,42 +38,43 @@ public enum QoderCreditsReader {
                 parsed.observations = retained.values.sorted { $0.recordKey < $1.recordKey }
                 parsed.titles.merge(old?.qoderCredits?.titles ?? [:]) { current, _ in current }
             } catch {
-                parsed = old?.qoderCredits ?? QoderCreditFile(sourcePath: url.path)
-                parsed.unreadable = true
+                // Preserve the last complete observation; do not label a failed parse as current.
+                ScanContext.current?.recordFailure(ScanFailure.classify(error))
+                throw error
             }
-            await ledger.store(FileCacheEntry(filePath: key, mtime: meta.mtime, size: meta.size,
-                                               records: [], qoderCredits: parsed))
+            try before.verifyUnchanged(at: url)
+            guard await ledger.store(FileCacheEntry(filePath: key, mtime: meta.mtime, size: meta.size,
+                                                    records: [], qoderCredits: parsed)) else {
+                try ScanContext.checkCancellation()
+                throw ScanContext.current?.snapshot().failure ?? ScanFailure.readFailed
+            }
         }
         for entry in await ledger.allEntries() {
+            try ScanContext.checkCancellation()
             guard var data = entry.qoderCredits, data.sourcePath.hasPrefix(root.path + "/"),
                   !existing.contains(data.sourcePath) else { continue }
             data.sourceMissing = !fm.fileExists(atPath: data.sourcePath)
             if !data.sourceMissing { data.unreadable = true }
-            await ledger.store(FileCacheEntry(filePath: entry.filePath, mtime: entry.mtime, size: entry.size,
-                                               records: entry.records, details: entry.details, qoderCredits: data))
+            guard await ledger.store(FileCacheEntry(filePath: entry.filePath, mtime: entry.mtime, size: entry.size,
+                                                    records: entry.records, details: entry.details, qoderCredits: data)) else {
+                try ScanContext.checkCancellation()
+                throw ScanContext.current?.snapshot().failure ?? ScanFailure.readFailed
+            }
         }
-        await ledger.store(FileCacheEntry(filePath: ledgerPrefix + root.path + "/scan", mtime: Date(),
-                                           size: 0, records: [], qoderCredits: status))
+        guard await ledger.store(FileCacheEntry(filePath: ledgerPrefix + root.path + "/scan", mtime: Date(),
+                                                size: 0, records: [], qoderCredits: status)) else {
+            try ScanContext.checkCancellation()
+            throw ScanContext.current?.snapshot().failure ?? ScanFailure.readFailed
+        }
     }
 
-    private static func enumerate(root: URL) -> (files: [URL], failed: Bool) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: root.path) else { return ([], false) }
-        var failed = false
-        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
-                                              options: [.skipsHiddenFiles], errorHandler: { _, _ in
-            failed = true
-            return true
-        }) else { return ([], true) }
-        var files: [URL] = []
-        for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-            files.append(url.resolvingSymlinksInPath())
-        }
-        return (files, failed)
+    private static func enumerate(root: URL) throws -> (files: [URL], failed: Bool) {
+        let files = try JSONLReader.findFiles(under: root) { $0.pathExtension == "jsonl" }
+        return (files.map { $0.resolvingSymlinksInPath() }, false)
     }
 
     static func parse(url: URL) throws -> QoderCreditFile {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        try ScanContext.checkCancellation()
         var file = QoderCreditFile(sourcePath: url.path)
         var records: [String: QoderCreditObservation] = [:]
         var anonymousOccurrences: [String: Int] = [:]
@@ -84,17 +82,22 @@ public enum QoderCreditsReader {
             ? url.deletingPathExtension().lastPathComponent : nil
         let expectedSession = subagent == nil ? url.deletingPathExtension().lastPathComponent
             : url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
-        for line in data.split(separator: 0x0A) {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else {
-                file.malformedRecords += 1; continue
+        try JSONLReader.forEachRawLine(at: url) { line in
+            try ScanContext.checkCancellation()
+            guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+                file.malformedRecords += 1
+                ScanContext.current?.malformedLine()
+                return
             }
             guard obj["type"] as? String == "assistant",
                   let message = obj["message"] as? [String: Any],
-                  let usage = message["usage"] as? [String: Any] else { continue }
+                  let usage = message["usage"] as? [String: Any] else { return }
             // 显式未完成的流式片段不记；旧格式不含 stop_reason 时保留，依请求标识去重。
-            if message["stop_reason"] is NSNull { continue }
+            if message["stop_reason"] is NSNull { return }
             guard let timestamp = (obj["timestamp"] as? String).flatMap(ISODateParser.parse) else {
-                file.malformedRecords += 1; continue
+                file.malformedRecords += 1
+                ScanContext.current?.malformedLine()
+                return
             }
             func identifier(_ value: Any?) -> String? {
                 guard let string = value as? String, !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -107,7 +110,7 @@ public enum QoderCreditsReader {
             // 无编号时仅在原文件内稳定识别；截断后不能按旧行号覆盖另一条历史请求。
             var anonymousKey = ""
             if kind == "local" {
-                let hash = SHA256.hash(data: Data(line)).map { String(format: "%02x", $0) }.joined()
+                let hash = SHA256.hash(data: line).map { String(format: "%02x", $0) }.joined()
                 anonymousOccurrences[hash, default: 0] += 1
                 anonymousKey = "\(url.path):\(hash):\(anonymousOccurrences[hash]!)"
             }
@@ -115,7 +118,7 @@ public enum QoderCreditsReader {
             let recordKey = uuid.map { "record:\($0)" } ?? messageId.map { "message:\($0)" } ?? key
             let session = identifier(obj["sessionId"]) ?? identifier(obj["session_id"]) ?? expectedSession
             let model = identifier(message["model"]) ?? "(模型未知)"
-            if model == "<synthetic>" { continue }
+            if model == "<synthetic>" { return }
             var invalid: [String] = []
             func number(_ field: String) -> Decimal? {
                 guard let value = usage[field], !(value is NSNull) else { return nil }
@@ -145,7 +148,7 @@ public enum QoderCreditsReader {
         }
         file.observations = records.values.sorted { $0.recordKey < $1.recordKey }
         // 复用既有标题优先级；子代理文件的首条正文不覆盖主会话标题。
-        if subagent == nil { file.titles = ClaudeDetailScanner.index(url: url).titles }
+        if subagent == nil { file.titles = try ClaudeDetailScanner.index(url: url).titles }
         return file
     }
 

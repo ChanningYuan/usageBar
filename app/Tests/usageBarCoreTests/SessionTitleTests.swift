@@ -56,7 +56,7 @@ final class SessionTitleTests: XCTestCase {
         try lines.joined(separator: "\n")
             .write(to: dir.appendingPathComponent("s1.jsonl"), atomically: true, encoding: .utf8)
 
-        let detail = await ClaudeDetailScanner().detail(providerId: "claude-code", root: dir, window: .all)
+        let detail = try await ClaudeDetailScanner().detail(providerId: "claude-code", root: dir, window: .all)
         XCTAssertEqual(detail.sessions.count, 1)
         XCTAssertEqual(detail.sessions.first?.title, "第二次改名",
                        "⛔ 回归：/rename 的 custom-title 没生效（应压过 ai-title，且多次改名取最后一条）")
@@ -77,7 +77,7 @@ final class SessionTitleTests: XCTestCase {
         try lines.joined(separator: "\n")
             .write(to: dir.appendingPathComponent("s2.jsonl"), atomically: true, encoding: .utf8)
 
-        let detail = await ClaudeDetailScanner().detail(providerId: "claude-code", root: dir, window: .all)
+        let detail = try await ClaudeDetailScanner().detail(providerId: "claude-code", root: dir, window: .all)
         XCTAssertEqual(detail.sessions.first?.title, "AI 自动起的标题")
     }
 

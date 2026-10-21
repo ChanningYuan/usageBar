@@ -20,7 +20,7 @@ final class ProviderVisibilitySettings: ObservableObject {
 
     @Published private(set) var disabledProviders: Set<String> {
         didSet {
-            UserDefaults.standard.set(Array(disabledProviders), forKey: Keys.disabledProviders)
+            UsageRuntime.defaults.set(Array(disabledProviders), forKey: Keys.disabledProviders)
         }
     }
 
@@ -31,7 +31,7 @@ final class ProviderVisibilitySettings: ObservableObject {
     }
 
     private init() {
-        let defaults = UserDefaults.standard
+        let defaults = UsageRuntime.defaults
         let pd = defaults.array(forKey: Keys.disabledProviders) as? [String] ?? []
         var disabled = Set(pd)
 
@@ -85,7 +85,7 @@ final class ProviderVisibilitySettings: ObservableObject {
     /// 调用方在每次 refresh 后调用即可，非首次是 no-op。
     /// - Parameter providerIdsToKeep: 本次应保留可见的 provider id 集合（有用量或有本地数据）。
     func autoConfigureFirstRunIfNeeded(providerIdsToKeep: Set<String>) {
-        guard !UserDefaults.standard.bool(forKey: Keys.didAutoConfigure) else { return }
+        guard !UsageRuntime.defaults.bool(forKey: Keys.didAutoConfigure) else { return }
         // 还没拉到任何数据时（全 0 且无本地数据）先不动，等有数据的那次 refresh 再配置，避免把所有人都关掉
         guard !providerIdsToKeep.isEmpty else { return }
         var disabled = disabledProviders
@@ -93,6 +93,6 @@ final class ProviderVisibilitySettings: ObservableObject {
             disabled.insert(p.id)
         }
         disabledProviders = disabled
-        UserDefaults.standard.set(true, forKey: Keys.didAutoConfigure)
+        UsageRuntime.defaults.set(true, forKey: Keys.didAutoConfigure)
     }
 }

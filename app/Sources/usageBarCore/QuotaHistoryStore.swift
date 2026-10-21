@@ -53,9 +53,7 @@ public actor QuotaHistoryStore {
     /// 默认路径：与 RateLimitStore 的 rate-limit-snapshot.json 同目录
     /// （`RateLimitStore.diskPath` 是 @MainActor 隔离的，这里不能引用，路径自建同款）。
     public static var defaultPath: URL {
-        let appSupport = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("usageBar", isDirectory: true)
+        return UsageRuntime.stateDirectory
             .appendingPathComponent("quota-history.jsonl")
     }
 

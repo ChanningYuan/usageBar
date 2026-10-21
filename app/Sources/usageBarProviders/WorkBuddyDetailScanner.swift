@@ -24,10 +24,14 @@ import usageBarCore
 /// 将来若支持 BYOK（自带 key）：那时真实模型名是本地已知的（用户自己填 provider/model/url）
 /// → 该行自动升级到「等效美元」档。档位按**行**判定，不写死在 provider 上（见 `CostUnit`）。
 public actor WorkBuddyDetailScanner {
-    public static let shared = WorkBuddyDetailScanner()
-    public init() {}
+    public static let shared = WorkBuddyDetailScanner(checkpointDirectory:
+        UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"))
+    private let checkpoints: ScanCheckpointStore
+    public init(checkpointDirectory: URL? = nil) {
+        checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
+    }
 
-    struct Row {
+    struct Row: Codable {
         let date: String
         let sessionId: String
         let model: String
@@ -39,13 +43,13 @@ public actor WorkBuddyDetailScanner {
     }
 
     /// sessionId → 会话标题的三档来源（优先级从高到低）
-    struct SessionMeta {
+    struct SessionMeta: Codable {
         var aiTitle: String?        // WorkBuddy 自己写的 `type=="ai-title"` 行（和 Claude Code 同款）
         var firstUserText: String?  // 首条真实用户输入
         var cwd: String?            // 兜底：工作目录名
     }
 
-    struct FileParse {
+    struct FileParse: Codable {
         let rows: [Row]
         let metas: [String: SessionMeta]
     }
@@ -59,25 +63,30 @@ public actor WorkBuddyDetailScanner {
     private var cache: [String: CacheEntry] = [:]
 
     private var projectsDir: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".workbuddy/projects")
+        UsageRuntime.sourceHomeDirectory.appendingPathComponent(".workbuddy/projects")
     }
 
     public func detail(window: TimeWindow, weekStartMonday: Bool = true,
-                       now: Date = Date()) async -> ProviderDetail {
+                       now: Date = Date()) async throws -> ProviderDetail {
+        try ScanContext.checkCancellation()
         var rows: [Row] = []
         var metas: [String: SessionMeta] = [:]
 
-        guard FileManager.default.fileExists(atPath: projectsDir.path) else {
-            return .empty(providerId: "workbuddy", windowId: window.id)
-        }
-        for url in JSONLReader.findFiles(under: projectsDir, where: { $0.pathExtension == "jsonl" }) {
+        for url in try JSONLReader.findFiles(under: projectsDir, where: { $0.pathExtension == "jsonl" }) {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let meta = FileMetadata.read(at: path) else { continue }
+            let meta = try ScanFileSnapshot.capture(at: url)
             let fp: FileParse
             if let c = cache[path], c.mtime == meta.mtime, c.size == meta.size {
                 fp = c.parse
+            } else if let saved = try checkpoints.load(kind: "workbuddy-details", source: url, snapshot: meta,
+                                                       version: 2, as: FileParse.self) {
+                fp = saved
+                cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             } else {
-                fp = Self.parse(url: url)
+                fp = try Self.parse(url: url)
+                try meta.verifyUnchanged(at: url)
+                try checkpoints.save(fp, kind: "workbuddy-details", source: url, snapshot: meta, version: 2)
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             }
             rows.append(contentsOf: fp.rows)
@@ -96,18 +105,26 @@ public actor WorkBuddyDetailScanner {
 
     /// 全量明细 → 写进持久账本（v0.3.33）。
     /// 金额走 `nativeCost`（信用点由数据自带，模型名是 auto 打码、查不到价目表）。
-    public func allDetails() async -> [FileDetailRecord] {
-        guard FileManager.default.fileExists(atPath: projectsDir.path) else { return [] }
+    public func allDetails(urls: [URL]? = nil) async throws -> [FileDetailRecord] {
+        try ScanContext.checkCancellation()
         var rows: [Row] = []
         var metas: [String: SessionMeta] = [:]
-        for url in JSONLReader.findFiles(under: projectsDir, where: { $0.pathExtension == "jsonl" }) {
+        let files = try urls ?? JSONLReader.findFiles(under: projectsDir, where: { $0.pathExtension == "jsonl" })
+        for url in files {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let meta = FileMetadata.read(at: path) else { continue }
+            let meta = try ScanFileSnapshot.capture(at: url)
             let fp: FileParse
             if let c = cache[path], c.mtime == meta.mtime, c.size == meta.size {
                 fp = c.parse
+            } else if let saved = try checkpoints.load(kind: "workbuddy-details", source: url, snapshot: meta,
+                                                       version: 2, as: FileParse.self) {
+                fp = saved
+                cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             } else {
-                fp = Self.parse(url: url)
+                fp = try Self.parse(url: url)
+                try meta.verifyUnchanged(at: url)
+                try checkpoints.save(fp, kind: "workbuddy-details", source: url, snapshot: meta, version: 2)
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             }
             rows.append(contentsOf: fp.rows)
@@ -119,7 +136,8 @@ public actor WorkBuddyDetailScanner {
                 metas[sid] = cur
             }
         }
-        return rows.map { r in
+        return try rows.map { r in
+            try ScanContext.checkCancellation()
             let m = metas[r.sessionId]
             let title = m?.aiTitle ?? m?.firstUserText
                 ?? m?.cwd.map { ($0 as NSString).lastPathComponent } ?? ""
@@ -177,7 +195,8 @@ public actor WorkBuddyDetailScanner {
 
     // MARK: - 单文件解析（窗口无关）
 
-    static func parse(url: URL) -> FileParse {
+    static func parse(url: URL) throws -> FileParse {
+        try ScanContext.checkCancellation()
         var rows: [Row] = []
         var metas: [String: SessionMeta] = [:]
         // ── 输出速度（v0.3.47）：每行有 id / parentId / timestamp（epoch 毫秒）。回复行的时间 = 写完的时间；
@@ -186,7 +205,7 @@ public actor WorkBuddyDetailScanner {
         var nodes: [String: (ts: Date?, parent: String?, generated: Bool)] = [:]
         var rowParents: [(row: Int, parent: String?)] = []
 
-        try? JSONLReader.forEachLine(at: url) { obj in
+        try JSONLReader.forEachLine(at: url) { obj in
             let type = obj["type"] as? String
             if let id = obj["id"] as? String, !id.isEmpty {
                 nodes[id] = (parseEpochMillis(obj["timestamp"]), obj["parentId"] as? String,

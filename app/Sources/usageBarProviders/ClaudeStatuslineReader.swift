@@ -15,7 +15,7 @@ public struct ClaudeStatuslineReader {
 
     /// statusline 写额度的文件（引导时注入的写命令目标）
     public static var quotaFile: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/usagebar-quota.json")
+        UsageRuntime.sourceHomeDirectory.appendingPathComponent(".claude/usagebar-quota.json")
     }
 
     public func read(now: Date = Date()) -> RateLimitSnapshot {
@@ -43,7 +43,7 @@ public struct ClaudeStatuslineReader {
     nonisolated(unsafe) private static var cachedPlan: String??
     static func planLabel() -> String? {
         if let p = cachedPlan { return p }
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude.json")
+        let url = UsageRuntime.sourceHomeDirectory.appendingPathComponent(".claude.json")
         var plan: String?
         if let data = try? Data(contentsOf: url),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {

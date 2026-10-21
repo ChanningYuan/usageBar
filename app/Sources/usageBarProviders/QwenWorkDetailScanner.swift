@@ -2,7 +2,7 @@ import Foundation
 import SQLite3
 import usageBarCore
 
-struct QwenWorkSessionMeta: Sendable, Equatable {
+struct QwenWorkSessionMeta: Sendable, Equatable, Codable {
     var databaseTitle: String?
     var customTitle: String?
     var aiTitle: String?
@@ -34,12 +34,33 @@ struct QwenWorkSessionMeta: Sendable, Equatable {
 /// token 仍来自 `QwenWorkSegmentParser`（与主列表完全同源同口径）；会话标题只把
 /// `agents.db` / transcript 当元数据补充，绝不从数据库的 context snapshot 取 token。
 public actor QwenWorkDetailScanner {
-    public static let shared = QwenWorkDetailScanner()
+    public static let shared = QwenWorkDetailScanner(checkpointDirectory:
+        UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"),
+        creditContextURL: UsageRuntime.stateDirectory.appendingPathComponent("qwen-credit-context.json"))
 
     private let sessionsRoot: URL
     private let projectsRoot: URL
     private let databasePath: String?
     private let billingStore: QwenWorkBillingStore
+    private let checkpoints: ScanCheckpointStore
+    private let creditContextURL: URL?
+
+    /// Only confirmed session timing/title is retained here. No token totals or billing amounts:
+    /// those continue to come from the historical ledger and billing store respectively.
+    private struct CreditSessionContext: Codable, Equatable {
+        var first: Date
+        var last: Date
+        var title: String
+        var lastActivity: Date
+    }
+
+    private struct CreditContextFile: Codable {
+        let version: Int
+        let sessions: [String: CreditSessionContext]
+    }
+
+    private var creditContexts: [String: CreditSessionContext] = [:]
+    private var creditContextsLoaded = false
 
     private struct MetaCacheEntry {
         let mtime: Date
@@ -51,29 +72,170 @@ public actor QwenWorkDetailScanner {
     private var databaseCache: MetaCacheEntry?
 
     public init(
-        sessionsRoot: URL = FileManager.default.homeDirectoryForCurrentUser
+        sessionsRoot: URL = UsageRuntime.sourceHomeDirectory
             .appendingPathComponent(".qwenworkcn/logs/sessions"),
-        projectsRoot: URL = FileManager.default.homeDirectoryForCurrentUser
+        projectsRoot: URL = UsageRuntime.sourceHomeDirectory
             .appendingPathComponent(".qwenworkcn/projects"),
-        databasePath: String? = FileManager.default.homeDirectoryForCurrentUser
+        databasePath: String? = UsageRuntime.sourceHomeDirectory
             .appendingPathComponent("Library/Application Support/QwenWorkCN/data/agents.db").path,
-        billingStore: QwenWorkBillingStore = .shared
+        billingStore: QwenWorkBillingStore = .shared,
+        checkpointDirectory: URL? = nil,
+        creditContextURL: URL? = nil
     ) {
         self.sessionsRoot = sessionsRoot
         self.projectsRoot = projectsRoot
         self.databasePath = databasePath
         self.billingStore = billingStore
+        checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
+        self.creditContextURL = creditContextURL
+    }
+
+    /// Decorate already-confirmed usage. This entry point never scans a tool directory/database
+    /// or refreshes a network account; it remains usable while an initialization scan is stopped.
+    public func decorateWithCachedCredits(
+        _ detail: ProviderDetail,
+        ledgerDetails: [FileDetailRecord],
+        window: TimeWindow,
+        weekStartMonday: Bool = true,
+        now: Date = Date()
+    ) async throws -> ProviderDetail {
+        try ScanContext.checkCancellation()
+        guard detail.providerId == "qwen-work", detail.windowId == window.id else {
+            throw ScanFailure.unsupportedFormat
+        }
+        try loadCreditContexts()
+        let history = try await billingStore.cachedHistoryForDetail()
+        try ScanContext.checkCancellation()
+        var contexts = creditContexts
+        // Historical positive-token requests remain useful even if their source files are gone,
+        // or before a new-format context cache has ever been written.
+        for record in ledgerDetails where record.provider == "qwen-work" && !record.sessionId.isEmpty {
+            try ScanContext.checkCancellation()
+            let at = record.lastActivity
+            guard at != .distantPast else { continue }
+            var value = contexts[record.sessionId] ?? CreditSessionContext(
+                first: at, last: at, title: record.title, lastActivity: at)
+            value.first = min(value.first, at)
+            value.last = max(value.last, at)
+            if at >= value.lastActivity, !record.title.isEmpty { value.title = record.title }
+            value.lastActivity = max(value.lastActivity, at)
+            contexts[record.sessionId] = value
+        }
+        let inWindow = DailyAggregator.windowPredicate(window, weekStartMonday: weekStartMonday, now: now)
+        let windowLedger = try history.ledger.filter {
+            try ScanContext.checkCancellation()
+            return inWindow(DailyAggregator.dateString(for: $0.occurredAt))
+        }
+        let credits = try Self.matchCreditsToSessions(windowLedger,
+            spans: contexts.mapValues { (first: $0.first, last: $0.last) },
+            checkCancellation: ScanContext.checkCancellation)
+        var totalCredits = 0.0
+        for entry in windowLedger {
+            try ScanContext.checkCancellation()
+            totalCredits += entry.credits
+        }
+        var seen = Set<String>()
+        var sessions = try detail.sessions.map { session in
+            try ScanContext.checkCancellation()
+            seen.insert(session.sessionId)
+            return SessionDetailRecord(sessionId: session.sessionId, title: session.title,
+                subtitle: session.subtitle, lastActivity: session.lastActivity,
+                tokens: session.tokens, cost: credits[session.sessionId] ?? 0,
+                credits: session.credits, models: session.models)
+        }
+        // A request made before token recording was enabled can still have real billed credits.
+        for (sessionId, amount) in credits where !seen.contains(sessionId) {
+            try ScanContext.checkCancellation()
+            let context = contexts[sessionId]
+            sessions.append(SessionDetailRecord(sessionId: sessionId,
+                title: context.map { $0.title.isEmpty ? "(无标题会话)" : $0.title } ?? "(无标题会话)",
+                subtitle: String(sessionId.prefix(8)), lastActivity: context?.lastActivity ?? .distantPast,
+                tokens: TokenBreakdown(), cost: amount))
+        }
+        sessions.sort { ($0.tokens.total, $0.cost) > ($1.tokens.total, $1.cost) }
+        try ScanContext.checkCancellation()
+        return ProviderDetail(providerId: detail.providerId, windowId: detail.windowId,
+            tokens: detail.tokens, cost: totalCredits, costAvailable: history.isAvailable,
+            costSyncedAt: history.lastSyncAt, sources: detail.sources,
+            models: detail.models, sessions: sessions, credits: detail.credits)
+    }
+
+    /// Called only by the successful main refresh, after its token records are confirmed.
+    /// Zero-token events extend the matching window without manufacturing any token record.
+    func confirmCreditContext(events: [QwenWorkUsageEvent], details: [FileDetailRecord]) throws {
+        try ScanContext.checkCancellation()
+        guard events.count == details.count else { throw ScanFailure.unsupportedFormat }
+        // An absent source has nothing to confirm. Do not probe or create auxiliary state,
+        // especially on a new installation whose state directory is not writable yet.
+        guard !events.isEmpty else { return }
+        try loadCreditContexts()
+        var updated = creditContexts
+        for (event, detail) in zip(events, details) {
+            try ScanContext.checkCancellation()
+            guard event.sessionId == detail.sessionId else { throw ScanFailure.unsupportedFormat }
+            var value = updated[event.sessionId] ?? CreditSessionContext(
+                first: event.timestamp, last: event.timestamp,
+                title: detail.title, lastActivity: detail.lastActivity)
+            value.first = min(value.first, event.timestamp)
+            value.last = max(value.last, event.timestamp)
+            if detail.lastActivity >= value.lastActivity, !detail.title.isEmpty { value.title = detail.title }
+            value.lastActivity = max(value.lastActivity, detail.lastActivity)
+            updated[event.sessionId] = value
+        }
+        guard updated != creditContexts else { return }
+        if let creditContextURL {
+            do {
+                ScanContext.current?.setStage(.saving)
+                let data = try JSONEncoder().encode(CreditContextFile(version: 1, sessions: updated))
+                try ScanContext.checkCancellation()
+                try FileManager.default.createDirectory(at: creditContextURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try data.write(to: creditContextURL, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: creditContextURL.path)
+            } catch {
+                let failure = ScanFailure.classify(error) == .cancelled ? ScanFailure.cancelled : .saveFailed
+                ScanContext.current?.recordFailure(failure)
+                throw failure
+            }
+        }
+        creditContexts = updated
+    }
+
+    private func loadCreditContexts() throws {
+        try ScanContext.checkCancellation()
+        guard !creditContextsLoaded else { return }
+        guard let creditContextURL else { creditContextsLoaded = true; return }
+        do {
+            guard try UsageSQLite.sourceExists(path: creditContextURL.path) else {
+                creditContextsLoaded = true
+                return
+            }
+            let snapshot = try ScanFileSnapshot.capture(at: creditContextURL)
+            let data = try Data(contentsOf: creditContextURL)
+            try ScanContext.checkCancellation()
+            let file = try JSONDecoder().decode(CreditContextFile.self, from: data)
+            guard file.version == 1 else { throw ScanFailure.cacheIncompatible }
+            try snapshot.verifyUnchanged(at: creditContextURL)
+            try ScanContext.checkCancellation()
+            creditContexts = file.sessions
+            creditContextsLoaded = true
+        } catch {
+            let failure = error is DecodingError ? ScanFailure.cacheUnreadable : ScanFailure.classify(error)
+            ScanContext.current?.recordFailure(failure)
+            throw failure
+        }
     }
 
     public func detail(
         window: TimeWindow,
         weekStartMonday: Bool = true,
         now: Date = Date()
-    ) async -> ProviderDetail {
-        let events = await QwenWorkEventStore.shared.events(under: sessionsRoot)
+    ) async throws -> ProviderDetail {
+        let events = try await QwenWorkEventStore.shared.events(under: sessionsRoot)
         let creditHistory = await billingStore.cachedHistory()
-        var metas = loadTranscriptMetas()
-        for (sessionId, databaseMeta) in loadDatabaseMetas() {
+        var metas = try loadTranscriptMetas()
+        for (sessionId, databaseMeta) in try loadDatabaseMetas() {
+            try ScanContext.checkCancellation()
             if var current = metas[sessionId] {
                 current.merge(databaseMeta)
                 metas[sessionId] = current
@@ -100,16 +262,17 @@ public actor QwenWorkDetailScanner {
     /// ⚠️ **不含积分**：千问办公的积分来自联网账单（`/user/billings`）+ 与本地会话按时间区间匹配，
     /// 不是逐条日志自带的数（详见 `QwenWorkBillingStore`）。积分保持原链路实时算，
     /// 账本只存 token —— 否则账单一变（同一会话的账单行金额会原地增长），账本里就是陈旧值。
-    public func allDetails() async -> [FileDetailRecord] {
-        let events = await QwenWorkEventStore.shared.events(under: sessionsRoot)
-        return detailRecords(for: events.filter { $0.tokens.total > 0 })
+    public func allDetails() async throws -> [FileDetailRecord] {
+        let events = try await QwenWorkEventStore.shared.events(under: sessionsRoot)
+        return try detailRecords(for: events.filter { $0.tokens.total > 0 })
     }
 
     /// 给定请求事件逐条出明细，**与入参顺序一一对应**（v0.3.41）。
     /// 主行把每个请求的明细和主列表数存进同一条账本记录，千问办公清理旧日志后明细也还在。
-    func detailRecords(for events: [QwenWorkUsageEvent]) -> [FileDetailRecord] {
-        var metas = loadTranscriptMetas()
-        for (sessionId, databaseMeta) in loadDatabaseMetas() {
+    func detailRecords(for events: [QwenWorkUsageEvent]) throws -> [FileDetailRecord] {
+        var metas = try loadTranscriptMetas()
+        for (sessionId, databaseMeta) in try loadDatabaseMetas() {
+            try ScanContext.checkCancellation()
             if var current = metas[sessionId] {
                 current.merge(databaseMeta)
                 metas[sessionId] = current
@@ -117,8 +280,9 @@ public actor QwenWorkDetailScanner {
                 metas[sessionId] = databaseMeta
             }
         }
-        return events.map { e in
-            FileDetailRecord(provider: "qwen-work", date: e.date, sessionId: e.sessionId,
+        return try events.map { e in
+            try ScanContext.checkCancellation()
+            return FileDetailRecord(provider: "qwen-work", date: e.date, sessionId: e.sessionId,
                              title: metas[e.sessionId]?.resolvedTitle ?? "",
                              model: e.model, lastActivity: e.timestamp, tokens: e.tokens,
                              timing: e.timing)
@@ -174,7 +338,7 @@ public actor QwenWorkDetailScanner {
             inWindow(DailyAggregator.dateString(for: $0.occurredAt))
         }
         for entry in windowLedger { totalCredits += entry.credits }
-        let creditsBySession = matchCreditsToSessions(windowLedger, spans: sessionSpan)
+        let creditsBySession = matchCreditsToSessions(windowLedger, spans: sessionSpan, checkCancellation: {})
 
         // qwork-ultimate 等是套餐/路由别名，不是真实模型 id，无法诚实折算 API 价格。
         // ⚠️ 模型级积分**永远给 0**：账单没有 model 字段，按 token 占比分摊就是编造（spec §1d）。
@@ -237,13 +401,25 @@ public actor QwenWorkDetailScanner {
         _ ledger: [QwenWorkCreditLedgerEntry],
         spans: [String: (first: Date, last: Date)]
     ) -> [String: Double] {
+        matchCreditsToSessions(ledger, spans: spans, checkCancellation: {})
+    }
+
+    static func matchCreditsToSessions(
+        _ ledger: [QwenWorkCreditLedgerEntry],
+        spans: [String: (first: Date, last: Date)],
+        checkCancellation: () throws -> Void
+    ) rethrows -> [String: Double] {
         guard !spans.isEmpty else { return [:] }
         var result: [String: Double] = [:]
         for entry in ledger {
+            try checkCancellation()
             let at = entry.occurredAt
             // 区间命中优先；同一时刻被多个会话区间覆盖时取区间更短的那个（更"贴身"的会话）
-            let containing = spans
-                .filter { $0.value.first <= at && at <= $0.value.last }
+            let containing = try spans
+                .filter {
+                    try checkCancellation()
+                    return $0.value.first <= at && at <= $0.value.last
+                }
                 .min { lhs, rhs in
                     lhs.value.last.timeIntervalSince(lhs.value.first)
                         < rhs.value.last.timeIntervalSince(rhs.value.first)
@@ -252,9 +428,12 @@ public actor QwenWorkDetailScanner {
                 result[hit.key, default: 0] += entry.credits
                 continue
             }
-            let nearest = spans
-                .map { ($0.key, min(abs($0.value.first.timeIntervalSince(at)),
-                                    abs($0.value.last.timeIntervalSince(at)))) }
+            let nearest = try spans
+                .map {
+                    try checkCancellation()
+                    return ($0.key, min(abs($0.value.first.timeIntervalSince(at)),
+                                        abs($0.value.last.timeIntervalSince(at))))
+                }
                 .min { $0.1 < $1.1 }
             if let nearest, nearest.1 <= matchTolerance {
                 result[nearest.0, default: 0] += entry.credits
@@ -265,20 +444,29 @@ public actor QwenWorkDetailScanner {
 
     // MARK: - 会话标题：transcript fallback
 
-    private func loadTranscriptMetas() -> [String: QwenWorkSessionMeta] {
-        guard FileManager.default.fileExists(atPath: projectsRoot.path) else { return [:] }
-        let files = JSONLReader.findFiles(under: projectsRoot) { $0.pathExtension == "jsonl" }
+    private func loadTranscriptMetas() throws -> [String: QwenWorkSessionMeta] {
+        let files = try JSONLReader.findFiles(under: projectsRoot) { $0.pathExtension == "jsonl" }
         var result: [String: QwenWorkSessionMeta] = [:]
 
         for url in files {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let fileMeta = FileMetadata.read(at: path) else { continue }
+            let fileMeta = try ScanFileSnapshot.capture(at: url)
             let parsed: [String: QwenWorkSessionMeta]
             if let cached = transcriptCache[path],
                cached.mtime == fileMeta.mtime, cached.size == fileMeta.size {
                 parsed = cached.metas
+                ScanContext.current?.cacheHit()
+            } else if let saved = try checkpoints.load(kind: "qwen-transcript-meta", source: url,
+                                                       snapshot: fileMeta, version: 1,
+                                                       as: [String: QwenWorkSessionMeta].self) {
+                parsed = saved
+                transcriptCache[path] = MetaCacheEntry(mtime: fileMeta.mtime, size: fileMeta.size, metas: parsed)
             } else {
-                parsed = Self.parseTranscriptMeta(url: url)
+                parsed = try Self.parseTranscriptMeta(url: url)
+                try fileMeta.verifyUnchanged(at: url)
+                try checkpoints.save(parsed, kind: "qwen-transcript-meta", source: url,
+                                     snapshot: fileMeta, version: 1)
                 transcriptCache[path] = MetaCacheEntry(
                     mtime: fileMeta.mtime, size: fileMeta.size, metas: parsed
                 )
@@ -296,9 +484,9 @@ public actor QwenWorkDetailScanner {
         return result
     }
 
-    static func parseTranscriptMeta(url: URL) -> [String: QwenWorkSessionMeta] {
+    static func parseTranscriptMeta(url: URL) throws -> [String: QwenWorkSessionMeta] {
         var metas: [String: QwenWorkSessionMeta] = [:]
-        try? JSONLReader.forEachLine(at: url) { obj in
+        try JSONLReader.forEachLine(at: url) { obj in
             guard let sessionId = (obj["sessionId"] as? String)
                     ?? (obj["session_id"] as? String),
                   !sessionId.isEmpty
@@ -358,37 +546,22 @@ public actor QwenWorkDetailScanner {
 
     // MARK: - 会话标题：agents.db（侧栏真实标题，最高优先级）
 
-    private func loadDatabaseMetas() -> [String: QwenWorkSessionMeta] {
-        guard let databasePath, let meta = databaseMetadata(path: databasePath) else { return [:] }
+    private func loadDatabaseMetas() throws -> [String: QwenWorkSessionMeta] {
+        try ScanContext.checkCancellation()
+        guard let databasePath, try UsageSQLite.sourceExists(path: databasePath) else { return [:] }
+        let meta = try UsageSQLite.Snapshot.capture(path: databasePath)
         if let cached = databaseCache,
            cached.mtime == meta.mtime, cached.size == meta.size {
             return cached.metas
         }
-        let parsed = Self.queryDatabaseMetas(path: databasePath)
+        let parsed = try Self.queryDatabaseMetas(path: databasePath)
+        try meta.verifyUnchanged(path: databasePath)
         databaseCache = MetaCacheEntry(mtime: meta.mtime, size: meta.size, metas: parsed)
         return parsed
     }
 
-    private func databaseMetadata(path: String) -> (mtime: Date, size: Int)? {
-        guard let db = FileMetadata.read(at: path) else { return nil }
-        let wal = FileMetadata.read(at: path + "-wal")
-        return (
-            max(db.mtime, wal?.mtime ?? .distantPast),
-            db.size + (wal?.size ?? 0)
-        )
-    }
-
-    static func queryDatabaseMetas(path: String) -> [String: QwenWorkSessionMeta] {
-        let uri = "file:\(path)?mode=ro"
-        var database: OpaquePointer?
-        guard sqlite3_open_v2(
-            uri, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil
-        ) == SQLITE_OK, let database else {
-            if let database { sqlite3_close(database) }
-            return [:]
-        }
-        defer { sqlite3_close(database) }
-
+    static func queryDatabaseMetas(path: String) throws -> [String: QwenWorkSessionMeta] {
+        try UsageSQLite.read(path: path) { database in
         let sql = """
         SELECT s.session_id,
                COALESCE(NULLIF(s.name, ''), NULLIF(c.name, '')),
@@ -398,16 +571,11 @@ public actor QwenWorkDetailScanner {
          WHERE s.session_id IS NOT NULL
            AND s.session_id != ''
         """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
-              let statement else {
-            if let statement { sqlite3_finalize(statement) }
-            return [:]
-        }
+        let statement = try UsageSQLite.prepare(sql, database: database)
         defer { sqlite3_finalize(statement) }
 
         var result: [String: QwenWorkSessionMeta] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try UsageSQLite.next(statement) {
             guard let sessionChars = sqlite3_column_text(statement, 0) else { continue }
             let sessionId = String(cString: sessionChars)
             let title = sqlite3_column_text(statement, 1).map { String(cString: $0) }
@@ -423,5 +591,6 @@ public actor QwenWorkDetailScanner {
             )
         }
         return result
+        }
     }
 }

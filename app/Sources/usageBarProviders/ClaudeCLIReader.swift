@@ -89,14 +89,14 @@ public struct ClaudeCLIReader {
     }
 
     static func claudeBinary() -> String? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = UsageRuntime.sourceHomeDirectory.path
         return ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     /// 删掉探测 cwd 对应的 projects 会话目录（cwd 的 / 被 claude 编码成 -）
     static func cleanupProbeSessions() {
-        let projects = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+        let projects = UsageRuntime.sourceHomeDirectory.appendingPathComponent(".claude/projects")
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: projects.path) else { return }
         for name in entries where name.contains("usagebar-claude-probe") {
             try? FileManager.default.removeItem(at: projects.appendingPathComponent(name))

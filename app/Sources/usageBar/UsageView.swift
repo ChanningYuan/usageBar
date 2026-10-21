@@ -335,6 +335,7 @@ struct UsageRootView: View {
     /// 按行数动态算 popover 内容区高度,空状态(0 行)给个最小占位
     /// 26pt 行高 + 5pt 间距,加 16pt 上下 padding。header/footer 各约 28pt。
     private var contentHeight: CGFloat {
+        if displayedProviderIds.isEmpty && (!viewModel.guideDismissed || viewModel.isRefreshing) { return 130 }
         let n = max(displayedProviderIds.count, 1)
         // 每块 = 行 32 + 块内上下 padding 6；块间距 5；content 上下 padding 16
         var h = CGFloat(n) * 38 + CGFloat(max(0, n - 1)) * 5 + 16
@@ -473,7 +474,18 @@ struct UsageRootView: View {
             if visible.isEmpty {
                 centeredHint("所有 provider 都已在偏好设置中关闭")
             } else if displayed.isEmpty {
-                centeredHint(noUsageMessage)
+                if !viewModel.guideDismissed || viewModel.isRefreshing {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(viewModel.isRefreshing ? "正在读取你的 AI 工具记录" : "还没有可展示的用量")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(viewModel.firstResultShown ? "当前周期暂无使用，已读取的历史可切换到累计查看。" : "无需配置全部工具。先查看检测结果，按相关提示处理即可。")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        HStack {
+                            Button("查看读取状态") { ReadStatusWindowController.shared.show(model: viewModel) }
+                            if !viewModel.isRefreshing { Button("稍后处理") { viewModel.dismissGuide() } }
+                        }.controlSize(.small)
+                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                } else { centeredHint(noUsageMessage) }
             } else {
                 VStack(spacing: 5) {
                     ForEach(displayed, id: \.self) { pid in
@@ -481,6 +493,7 @@ struct UsageRootView: View {
                         // 整块（provider 行 + 额度药丸）作为一个可选中单元：悬浮高亮包住整块，点击进详情。
                         // 额度药丸只在「今日 tab + 已开启监测」时挂（额度是"此刻"状态，只属于今日；见 spec §2.3）。
                         ProviderBlockView(
+                            viewModel: viewModel,
                             stat: stat,
                             maxToken: maxT,
                             // 门禁由 provider 声明表决定（有 spec 才能 drill-in）；加详情页时漏改这里就是「点不进去」。
@@ -606,15 +619,17 @@ struct UsageRootView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Text("合计 \(formatTokens(visibleGrandTotal))")
+            Text("\(viewModel.isRefreshing ? "已读取" : "合计") \(formatTokens(visibleGrandTotal))")
                 .font(.system(size: 11, weight: .medium, design: .monospaced))   // 统一 11pt medium
                 .copyableExact(visibleGrandTotal)
 
             Spacer()
 
-            statusLabel
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)   // 刷新状态属次要信息，与缓存% 同层次调淡
+            Button { ReadStatusWindowController.shared.show(model: viewModel) } label: {
+                statusLabel.font(.system(size: 10))
+            }
+            .buttonStyle(.plain)
+            .help("查看各工具读取状态、停止、重试与诊断")
 
             Spacer()
 
@@ -670,17 +685,20 @@ struct UsageRootView: View {
                 ProgressView().controlSize(.mini)
                 // 首扫（缓存为空的第一次全量索引）给进度预期,别让用户以为卡死（0709 R2）;
                 // 常规刷新维持原有轻提示。
-                if viewModel.isFirstScan, let p = viewModel.scanProgress {
-                    Text("首次索引历史数据…（\(p.done)/\(p.total) 数据源）")
+                if let p = viewModel.scanProgress {
+                    Text("读取中 \(p.done)/\(p.total) · 查看")
                 } else {
                     Text("刷新中…")
                 }
             }
+        } else if viewModel.persistenceFailure != nil || viewModel.orderedReadStates.contains(where: \.needsAttention) {
+            Label("有待处理项 · 查看", systemImage: "exclamationmark.circle")
+                .foregroundStyle(.orange)
         } else if viewModel.justRefreshed {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-                Text("已更新")
+                Text("本轮读取结束")
                     .foregroundStyle(.green)
             }
             .transition(.opacity)
@@ -703,6 +721,7 @@ struct UsageRootView: View {
 /// 「provider 行 + 额度药丸」作为一个可选中块：悬浮高亮整块、点击进详情。
 /// 高亮包住行与药丸（此前只高亮行、药丸露在外面）；不再显示悬浮右箭头（每次悬浮都推一下、抖）。
 struct ProviderBlockView: View {
+    @ObservedObject var viewModel: UsageViewModel
     let stat: StatRecord
     let maxToken: Int
     let expandable: Bool
@@ -714,7 +733,15 @@ struct ProviderBlockView: View {
     var body: some View {
         VStack(spacing: 3) {
             ProviderRowView(stat: stat, maxToken: maxToken)
-            if showsPills { QuotaPillsRow(providerId: providerId) }
+                .confirmsFirstResult(stat.token > 0 ? viewModel.presentationEvidence(for: providerId, kind: .usage) : nil,
+                                     model: viewModel)
+            if showsPills {
+                let snapshot = RateLimitStore.shared.snapshot(for: providerId)
+                let hasVisibleQuota = snapshot.map { !$0.windows.isEmpty && QuotaReadEvidence.isTrusted($0) } ?? false
+                QuotaPillsRow(providerId: providerId)
+                    .confirmsFirstResult(hasVisibleQuota ? viewModel.presentationEvidence(for: providerId, kind: .quota) : nil,
+                                         model: viewModel)
+            }
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)

@@ -35,8 +35,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuItemValidati
         self.popover = NSPopover()
         self.viewModel = UsageViewModel()
         self.updaterController = SPUStandardUpdaterController(
-            startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+            startingUpdater: UsageRuntime.allowsSystemChanges, updaterDelegate: nil, userDriverDelegate: nil)
         super.init()
+        SettingsWindowController.shared.viewModel = viewModel
+        RateLimitCoordinator.usageViewModel = viewModel
 
         configureStatusItem()
         configurePopover()
@@ -50,10 +52,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuItemValidati
 
         Task {
             // 1. 先从磁盘读 mtime 缓存（< 100ms）
-            await FileMtimeCache.shared.loadFromDisk()
             RateLimitStore.shared.loadFromDisk()   // 额度快照：启动即从磁盘恢复，弹层立刻有旧值
             // 2. 触发第一次 refresh（命中持久化缓存的话 < 1s 完成）
-            await viewModel.refresh()
+            await viewModel.refresh(trigger: .startup)
             startRefreshTimer()
         }
     }
@@ -217,7 +218,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuItemValidati
         let timer = Timer(timeInterval: RefreshIntervalSettings.shared.interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.viewModel.refresh()
+                await self.viewModel.refresh(trigger: .automatic)
             }
         }
         RunLoop.main.add(timer, forMode: .common)

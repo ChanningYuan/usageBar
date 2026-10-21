@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import usageBarCore
 
 /// 弹层 / 设置窗的外观主题：深色 / 浅色 / 跟随系统。
 /// 用 `NSApp.appearance` 全局生效（菜单栏弹层 + 设置窗 + 右键菜单都跟随），持久化到 UserDefaults。
@@ -30,13 +31,13 @@ final class ThemeSettings: ObservableObject {
 
     @Published var theme: AppTheme {
         didSet {
-            UserDefaults.standard.set(theme.rawValue, forKey: Self.key)
+            UsageRuntime.defaults.set(theme.rawValue, forKey: Self.key)
             applyToApp()
         }
     }
 
     private init() {
-        let raw = UserDefaults.standard.string(forKey: Self.key) ?? AppTheme.system.rawValue
+        let raw = UsageRuntime.defaults.string(forKey: Self.key) ?? AppTheme.system.rawValue
         self.theme = AppTheme(rawValue: raw) ?? .system
     }
 

@@ -94,7 +94,7 @@ final class QwenWorkProviderTests: XCTestCase {
                 type: "奖励"
             ),
         ])
-        let detail = await QwenWorkDetailScanner(
+        let detail = try await QwenWorkDetailScanner(
             sessionsRoot: fixture.sessionsRoot,
             projectsRoot: fixture.projectsRoot,
             databasePath: nil,
@@ -175,7 +175,7 @@ final class QwenWorkProviderTests: XCTestCase {
         """
         XCTAssertEqual(sqlite3_exec(database, schema, nil, nil, nil), SQLITE_OK)
 
-        let metas = QwenWorkDetailScanner.queryDatabaseMetas(path: path)
+        let metas = try QwenWorkDetailScanner.queryDatabaseMetas(path: path)
         XCTAssertEqual(metas[sessionId]?.databaseTitle, "数据库侧栏标题")
 
         let fallback = QwenWorkSessionMeta(

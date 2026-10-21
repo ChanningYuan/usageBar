@@ -42,27 +42,27 @@ public actor QoderIdeDetailScanner {
     }
 
     private struct CacheEntry {
-        let mtime: Date
-        let size: Int
+        let snapshot: UsageSQLite.Snapshot
         let rows: [Row]
     }
 
     private var cache: CacheEntry?
 
     private var dbPath: String {
-        FileManager.default.homeDirectoryForCurrentUser
+        UsageRuntime.sourceHomeDirectory
             .appendingPathComponent("Library/Application Support/Qoder/SharedClientCache/cache/db/local.db")
             .path
     }
 
     public func detail(window: TimeWindow, weekStartMonday: Bool = true,
-                       now: Date = Date()) async -> ProviderDetail {
-        Self.compose(rows: load(), window: window, weekStartMonday: weekStartMonday, now: now)
+                       now: Date = Date()) async throws -> ProviderDetail {
+        Self.compose(rows: try load(), window: window, weekStartMonday: weekStartMonday, now: now)
     }
 
     /// 全量明细 → 写进持久账本（v0.3.33）。详情页从账本读，SQLite 被清理/锁住也能展开。
-    public func allDetails() async -> [FileDetailRecord] {
-        load().map { r in
+    public func allDetails() async throws -> [FileDetailRecord] {
+        try load().map { r in
+            try ScanContext.checkCancellation()
             var timing = GenerationTiming()
             timing.add(output: r.tokens.output, millis: r.genMillis)
             return FileDetailRecord(provider: "qoder-ide", date: r.date, sessionId: r.sessionId,
@@ -108,33 +108,19 @@ public actor QoderIdeDetailScanner {
 
     // MARK: - 读库（按 db + wal 的 mtime 缓存）
 
-    private func load() -> [Row] {
+    private func load() throws -> [Row] {
+        try ScanContext.checkCancellation()
         let path = dbPath
-        guard let meta = metadataWithWAL(dbPath: path) else { return [] }
-        if let c = cache, c.mtime == meta.mtime, c.size == meta.size { return c.rows }
-        let rows = Self.query(dbPath: path)
-        cache = CacheEntry(mtime: meta.mtime, size: meta.size, rows: rows)
+        guard try UsageSQLite.sourceExists(path: path) else { return [] }
+        let meta = try UsageSQLite.Snapshot.capture(path: path)
+        if let c = cache, c.snapshot == meta { return c.rows }
+        let rows = try Self.query(dbPath: path)
+        try meta.verifyUnchanged(path: path)
+        cache = CacheEntry(snapshot: meta, rows: rows)
         return rows
     }
-
-    /// WAL 模式下写入先落 `-wal`，主库 mtime 可能不动 → 必须把 wal 一起算进缓存键。
-    private func metadataWithWAL(dbPath: String) -> (mtime: Date, size: Int)? {
-        guard let db = FileMetadata.read(at: dbPath) else { return nil }
-        let wal = FileMetadata.read(at: dbPath + "-wal")
-        let mtime = max(db.mtime, wal?.mtime ?? .distantPast)
-        return (mtime, db.size + (wal?.size ?? 0))
-    }
-
-    static func query(dbPath: String) -> [Row] {
-        let uri = "file:\(dbPath)?mode=ro"
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
-              let db else {
-            if let db { sqlite3_close(db) }
-            return []
-        }
-        defer { sqlite3_close(db) }
-
+    static func query(dbPath: String) throws -> [Row] {
+        try UsageSQLite.read(path: dbPath) { db in
         // LEFT JOIN chat_session 取会话标题 —— Qoder IDE 把侧栏那个会话名存在 `session_title` 里
         // （样例："你好"），还有 `project_name` 可作兜底。主行 `QoderIdeProvider` 只读 chat_message，
         // 详情页要标题就必须 join（v0.3.22 首版漏了，会话名显示成 sessionId 前缀）。
@@ -151,15 +137,11 @@ public actor QoderIdeDetailScanner {
            AND m.token_info IS NOT NULL
            AND m.token_info != ''
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            if let stmt { sqlite3_finalize(stmt) }
-            return []
-        }
+        let stmt = try UsageSQLite.prepare(sql, database: db)
         defer { sqlite3_finalize(stmt) }
 
         var rows: [Row] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try UsageSQLite.next(stmt) {
             let gmtMs = sqlite3_column_int64(stmt, 0)
             guard gmtMs > 0, let tokenC = sqlite3_column_text(stmt, 1) else { continue }
             guard let tb = parseTokenInfo(String(cString: tokenC)) else { continue }
@@ -180,6 +162,7 @@ public actor QoderIdeDetailScanner {
                             genMillis: prevMs.map { Int(gmtMs - $0) }))
         }
         return rows
+        }
     }
 
     /// `{"prompt_tokens":39005,"completion_tokens":67,"cached_tokens":37485,...}`

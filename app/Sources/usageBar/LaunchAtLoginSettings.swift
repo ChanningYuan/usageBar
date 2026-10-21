@@ -1,6 +1,7 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import usageBarCore
 
 /// 开机自启（登录项）：包装 SMAppService.mainApp。
 ///
@@ -14,6 +15,7 @@ final class LaunchAtLoginSettings: ObservableObject {
 
     /// UI 镜像；真值在系统登录项登记表里（SMAppService.status），refresh() 时回读
     @Published private(set) var isEnabled = false
+    @Published private(set) var errorMessage: String?
 
     /// 登录项登记只对真正的 .app 包有意义；debug 裸可执行文件（swift build 产物）下开关置灰，
     /// 免得把开发产物登记进登录项、或开关"拨不动"被当成 bug
@@ -29,11 +31,12 @@ final class LaunchAtLoginSettings: ObservableObject {
     }
 
     func setEnabled(_ on: Bool) {
+        errorMessage = nil
         do {
             if on { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
         } catch {
-            // 登记失败不弹错（罕见，如系统策略拦截）；UI 回读真实状态，开关自然回弹
+            errorMessage = "系统未允许更改开机启动。请在系统设置 → 通用 → 登录项中检查 usageBar；其他统计功能不受影响。"
         }
         refresh()
     }
@@ -41,9 +44,9 @@ final class LaunchAtLoginSettings: ObservableObject {
     /// 启动时调：首次启动（新装或升级后第一次）自动开启。
     /// 仅在真正的 .app 包里生效——debug 裸可执行文件（swift build 产物）绝不能把自己登记进登录项。
     func autoEnableOnce() {
-        guard Bundle.main.bundlePath.hasSuffix(".app") else { return }
-        guard !UserDefaults.standard.bool(forKey: Self.autoEnabledKey) else { return }
-        UserDefaults.standard.set(true, forKey: Self.autoEnabledKey)
+        guard UsageRuntime.allowsSystemChanges, Bundle.main.bundlePath.hasSuffix(".app") else { return }
+        guard !UsageRuntime.defaults.bool(forKey: Self.autoEnabledKey) else { return }
+        UsageRuntime.defaults.set(true, forKey: Self.autoEnabledKey)
         if !isEnabled { setEnabled(true) }
     }
 }

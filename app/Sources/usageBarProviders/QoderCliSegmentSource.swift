@@ -29,7 +29,7 @@ import usageBarCore
 enum QoderCliSegmentSource {
     /// 新日志源根目录
     static var defaultRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        UsageRuntime.sourceHomeDirectory
             .appendingPathComponent(".qoder/logs/sessions")
     }
 
@@ -48,9 +48,9 @@ enum QoderCliSegmentSource {
     /// transcript 却不会删 —— 判据会随日志清理而漂移，用量哪天自己涨回来且查不出原因，
     /// 除非再自建一套持久标记去对抗它。改用「有没有 transcript」，判据天然稳定。
     /// 详见 `QoderCliProvider.fetchDailyRecords` 的口径说明。
-    static func projectRoot(in url: URL) -> String? {
+    static func projectRoot(in url: URL) throws -> String? {
         var found: String?
-        try? JSONLReader.forEachLine(at: url) { obj in
+        try JSONLReader.forEachLine(at: url) { obj in
             guard found == nil,
                   (obj["type"] as? String) == "session.config.loaded",
                   let data = obj["data"] as? [String: Any] else { return }
@@ -70,9 +70,10 @@ enum QoderCliSegmentSource {
 /// 单独一个 actor 而不是复用千问那个：两者根目录不同、provider id 不同，
 /// 合一会让缓存 key 冲突且 provider 归属混淆。
 actor QoderCliSegmentStore {
-    static let shared = QoderCliSegmentStore()
+    static let shared = QoderCliSegmentStore(checkpointDirectory:
+        UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"))
 
-    private struct CacheEntry {
+    private struct CacheEntry: Codable {
         let mtime: Date
         let size: Int
         let events: [QwenWorkUsageEvent]
@@ -88,6 +89,11 @@ actor QoderCliSegmentStore {
     }
 
     private var cache: [String: CacheEntry] = [:]
+    private let checkpoints: ScanCheckpointStore
+
+    init(checkpointDirectory: URL? = nil) {
+        checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
+    }
 
     /// 读取该根目录下全部 segment 事件（按 (会话, 请求) 跨文件去重）+ 各会话的工作目录。
     ///
@@ -96,13 +102,15 @@ actor QoderCliSegmentStore {
     ///
     /// v0.3.34：顺带产出 `projectRoots`。**只在缓存未命中时多读一遍该文件**，
     /// 稳态（文件没变）零额外 IO；且工作目录不进任何 token 计算，纯展示用。
-    func scan(under root: URL) -> Scan {
+    func scan(under root: URL) throws -> Scan {
+        try ScanContext.checkCancellation()
         var combined: [QwenWorkUsageEvent] = []
         var roots: [String: String] = [:]
 
-        for url in QwenWorkSegmentParser.files(under: root).sorted(by: { $0.path < $1.path }) {
+        for url in try QwenWorkSegmentParser.files(under: root).sorted(by: { $0.path < $1.path }) {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let fileMeta = FileMetadata.read(at: path) else { continue }
+            let fileMeta = try ScanFileSnapshot.capture(at: url)
             // sessionId 直接来自路径 `<sessionId>/segments/*.jsonl`，与解析器同源
             let sessionId = url.deletingLastPathComponent()
                 .deletingLastPathComponent().lastPathComponent
@@ -110,10 +118,17 @@ actor QoderCliSegmentStore {
             let entry: CacheEntry
             if let cached = cache[path], cached.mtime == fileMeta.mtime, cached.size == fileMeta.size {
                 entry = cached
+                ScanContext.current?.cacheHit()
+            } else if let saved = try checkpoints.load(kind: "qoder-segments", source: url,
+                                                       snapshot: fileMeta, version: 2, as: CacheEntry.self) {
+                entry = saved
+                cache[path] = saved
             } else {
-                entry = CacheEntry(mtime: fileMeta.mtime, size: fileMeta.size,
-                                   events: (try? QwenWorkSegmentParser.parseFile(url: url)) ?? [],
+                entry = try CacheEntry(mtime: fileMeta.mtime, size: fileMeta.size,
+                                   events: QwenWorkSegmentParser.parseFile(url: url),
                                    projectRoot: QoderCliSegmentSource.projectRoot(in: url))
+                try fileMeta.verifyUnchanged(at: url)
+                try checkpoints.save(entry, kind: "qoder-segments", source: url, snapshot: fileMeta, version: 2)
                 cache[path] = entry
             }
             combined.append(contentsOf: entry.events)
@@ -121,9 +136,13 @@ actor QoderCliSegmentStore {
         }
 
         var seen = Set<String>()
-        let events = combined
+        ScanContext.current?.setStage(.aggregating)
+        let events = try combined
             .sorted { $0.timestamp < $1.timestamp }
-            .filter { seen.insert("\($0.sessionId)\u{0}\($0.requestId)").inserted }
+            .filter {
+                try ScanContext.checkCancellation()
+                return seen.insert("\($0.sessionId)\u{0}\($0.requestId)").inserted
+            }
         return Scan(events: events, projectRoots: roots)
     }
 

@@ -21,32 +21,48 @@ public struct WorkBuddyProvider: UsageProvider {
     public let brandColor = "#5B5BD6"
 
     private var projectsDir: URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = UsageRuntime.sourceHomeDirectory
         return home.appendingPathComponent(".workbuddy/projects")
     }
 
     public init() {}
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
-        guard FileManager.default.fileExists(atPath: projectsDir.path) else { return [] }
-
-        let jsonlFiles = JSONLReader.findFiles(under: projectsDir) { url in
+        try ScanContext.checkCancellation()
+        let checkpoints = ScanCheckpointStore(directory:
+            UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"))
+        let jsonlFiles = try JSONLReader.findFiles(under: projectsDir) { url in
             url.pathExtension == "jsonl"
         }
+        // No current source does not invalidate history retained from earlier reads.
+        guard !jsonlFiles.isEmpty else { return [] }
 
         var allRecords: [FileDailyRecord] = []
+        var entries: [FileCacheEntry] = []
+        var snapshots: [(URL, ScanFileSnapshot)] = []
         for url in jsonlFiles {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let meta = FileMetadata.read(at: path) else { continue }
+            let meta = try ScanFileSnapshot.capture(at: url)
+            snapshots.append((url, meta))
 
             if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size) {
                 allRecords.append(contentsOf: entry.records)
                 continue
             }
 
-            let records = (try? parseFile(url: url)) ?? []
+            let records: [FileDailyRecord]
+            if let saved = try checkpoints.load(kind: "workbuddy-daily", source: url, snapshot: meta,
+                                                version: 1, as: [FileDailyRecord].self) {
+                records = saved
+            } else {
+                records = try parseFile(url: url)
+                try meta.verifyUnchanged(at: url)
+                try checkpoints.save(records, kind: "workbuddy-daily", source: url, snapshot: meta, version: 1)
+            }
+            try meta.verifyUnchanged(at: url)
             let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)
-            await FileMtimeCache.shared.store(entry)
+            entries.append(entry)
             allRecords.append(contentsOf: records)
         }
 
@@ -55,7 +71,20 @@ public struct WorkBuddyProvider: UsageProvider {
         // v0.3.33：明细落进持久账本（详情页从此读账本，源被清理/锁住也能展开）。
         // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的快路径也要写，
         // 否则第二轮起明细就不再更新（首扫时数据源没就绪的 provider 会永远空着）。
-        await Self.storeDetails(WorkBuddyDetailScanner.shared)
+        let details = try await WorkBuddyDetailScanner.shared.allDetails(urls: jsonlFiles)
+        // 两遍读取都完成且源文件未变，才一次提交主列表与明细；停止/失败保留旧账。
+        for (url, snapshot) in snapshots {
+            try ScanContext.checkCancellation()
+            try snapshot.verifyUnchanged(at: url)
+        }
+        entries.append(FileCacheEntry(
+            filePath: "usagebar://detail-ledger/workbuddy", mtime: Date(), size: details.count,
+            records: [], details: details))
+        try ScanContext.checkCancellation()
+        guard await FileMtimeCache.shared.storeBatch(entries) else {
+            try ScanContext.checkCancellation()
+            throw ScanFailure.readFailed
+        }
         return allRecords
     }
 
@@ -108,15 +137,6 @@ public struct WorkBuddyProvider: UsageProvider {
         }
         guard ms > 0 else { return nil }
         return Date(timeIntervalSince1970: ms / 1000.0)
-    }
-
-    /// 把 scanner 的全量明细写进账本（合成 key，每轮覆盖）。
-    private static func storeDetails(_ scanner: WorkBuddyDetailScanner) async {
-        let details = await scanner.allDetails()
-        guard !details.isEmpty else { return }
-        await FileMtimeCache.shared.store(FileCacheEntry(
-            filePath: "usagebar://detail-ledger/workbuddy", mtime: Date(), size: details.count,
-            records: [], details: details))
     }
 
 }

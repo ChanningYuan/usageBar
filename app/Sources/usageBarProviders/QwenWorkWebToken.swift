@@ -96,6 +96,7 @@ public enum QwenWorkWebTokenKeychain {
     }
 
     public static func load() -> QwenWorkWebTokenRecord? {
+        guard !UsageRuntime.isIsolated else { return nil }
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -109,6 +110,7 @@ public enum QwenWorkWebTokenKeychain {
 
     @discardableResult
     public static func save(_ record: QwenWorkWebTokenRecord) -> Bool {
+        guard !UsageRuntime.isIsolated else { return false }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(record) else { return false }
@@ -123,6 +125,7 @@ public enum QwenWorkWebTokenKeychain {
     }
 
     public static func delete() {
+        guard !UsageRuntime.isIsolated else { return }
         SecItemDelete(baseQuery as CFDictionary)
     }
 }
@@ -133,16 +136,16 @@ public enum QwenWorkChromeBackoff {
     public static let duration: TimeInterval = 6 * 3600
 
     public static func deniedUntil(now: Date = Date()) -> Date? {
-        guard let until = UserDefaults.standard.object(forKey: key) as? Date, until > now else { return nil }
+        guard let until = UsageRuntime.defaults.object(forKey: key) as? Date, until > now else { return nil }
         return until
     }
 
     public static func noteDenied(now: Date = Date()) {
-        UserDefaults.standard.set(now.addingTimeInterval(duration), forKey: key)
+        UsageRuntime.defaults.set(now.addingTimeInterval(duration), forKey: key)
     }
 
     public static func clear() {
-        UserDefaults.standard.removeObject(forKey: key)
+        UsageRuntime.defaults.removeObject(forKey: key)
     }
 }
 
@@ -167,7 +170,7 @@ public enum ChromeCookieReader {
     public static let safeStorageService = "Chrome Safe Storage"
 
     /// Chrome 各 Profile 的 Cookies 库路径（Default / Profile 1 / …）。
-    public static func cookieDatabases(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+    public static func cookieDatabases(home: URL = UsageRuntime.sourceHomeDirectory) -> [URL] {
         let root = home.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
         guard let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
             return []

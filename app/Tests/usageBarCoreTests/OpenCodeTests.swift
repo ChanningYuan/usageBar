@@ -28,7 +28,7 @@ final class OpenCodeTests: XCTestCase {
                 ("msg_zero", "ses_root", now, "\"claude-opus-4-8\"", 0, 0, 0, 0, 0, 0),  // 全 0 → 跳过
             ])
 
-        let (messages, sessions) = OpenCodeDB.load(dbPath: dbPath)
+        let (messages, sessions) = try OpenCodeDB.load(dbPath: dbPath)
 
         XCTAssertEqual(messages.count, 2, "全 0 token 的消息应被过滤")
         let m1 = try XCTUnwrap(messages.first { $0.sessionId == "ses_root" })
@@ -64,7 +64,7 @@ final class OpenCodeTests: XCTestCase {
                 ("msg_u", "ses_r", now, "\"glm-5.2\"", 1000, 100, 0, 0, 0, 0),
             ])
 
-        let messages = OpenCodeDB.load(dbPath: dbPath).messages
+        let messages = try OpenCodeDB.load(dbPath: dbPath).messages
         let g = try XCTUnwrap(messages.first { $0.modelId == "gpt-5.5-fast" })
         XCTAssertEqual(g.cost, 0.0095, accuracy: 1e-9)
         let u = try XCTUnwrap(messages.first { $0.modelId == "glm-5.2" })
@@ -136,16 +136,14 @@ final class OpenCodeTests: XCTestCase {
             sessions: [("ses_r", nil, "glm 订阅会话")],
             messages: [("msg_g", "ses_r", now, "\"glm-5.2\"", 1000, 100, 0, 0, 0, 0)])
 
-        let messages = OpenCodeDB.load(dbPath: dbPath).messages
+        let messages = try OpenCodeDB.load(dbPath: dbPath).messages
         let g = try XCTUnwrap(messages.first)
         // 过去显示 $0 的 glm,经远程表折算:1000×$0.6/1M + 100×$2.2/1M = $0.00082
         XCTAssertEqual(g.cost, 0.00082, accuracy: 1e-12)
     }
 
-    func testLoadMissingDBReturnsEmpty() {
-        let (messages, sessions) = OpenCodeDB.load(dbPath: "/nonexistent/opencode.db")
-        XCTAssertTrue(messages.isEmpty)
-        XCTAssertTrue(sessions.isEmpty)
+    func testLoadMissingDBThrows() {
+        XCTAssertThrowsError(try OpenCodeDB.load(dbPath: "/nonexistent/opencode.db"))
     }
 
     // MARK: - 按消息日归因（核心：跨天会话不再全记创建日）

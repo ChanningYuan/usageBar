@@ -17,7 +17,7 @@ import Foundation
 ///   - `reasoning` = `reasoning_output_tokens`（思考，output 的子集，**不计入 total**）
 ///   - `cacheCreate5m / 1h` 恒 0
 ///  这样 `total = input + output + cacheRead = input_tokens + output_tokens`，与 Codex 口径自洽。
-public struct TokenBreakdown: Sendable, Equatable {
+public struct TokenBreakdown: Sendable, Equatable, Codable {
     public var input: Int
     public var output: Int
     public var cacheCreate5m: Int

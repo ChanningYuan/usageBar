@@ -36,10 +36,10 @@ enum OpenCodeDB {
     static var dbPath: String {
         // opencode 遵守 XDG 规范；GUI 场景拿不到 shell export 的变量时自然走默认值
         let base: URL
-        if let xdg = ProcessInfo.processInfo.environment["XDG_DATA_HOME"], !xdg.isEmpty {
+        if !UsageRuntime.isIsolated, let xdg = ProcessInfo.processInfo.environment["XDG_DATA_HOME"], !xdg.isEmpty {
             base = URL(fileURLWithPath: xdg)
         } else {
-            base = FileManager.default.homeDirectoryForCurrentUser
+            base = UsageRuntime.sourceHomeDirectory
                 .appendingPathComponent(".local/share")
         }
         return base.appendingPathComponent("opencode/opencode.db").path
@@ -54,19 +54,14 @@ enum OpenCodeDB {
         return (mtime, size)
     }
 
-    /// 只读打开并解析全部 assistant 消息 + 会话映射。任何失败返回空（UI 显示 0，不崩）。
-    static func load(dbPath: String) -> (messages: [MessageRow], sessions: [String: SessionInfo]) {
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
-        guard sqlite3_open_v2("file:\(dbPath)?mode=ro", &db, flags, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return ([], [:])
+    /// 只读一致快照；失败与停止向上报告，绝不以空结果冒充成功。
+    static func load(dbPath: String) throws -> (messages: [MessageRow], sessions: [String: SessionInfo]) {
+        try UsageSQLite.read(path: dbPath) { db in
+            (try loadMessages(db), try loadSessions(db))
         }
-        defer { sqlite3_close(db) }
-        return (loadMessages(db), loadSessions(db))
     }
 
-    private static func loadMessages(_ db: OpaquePointer) -> [MessageRow] {
+    private static func loadMessages(_ db: OpaquePointer) throws -> [MessageRow] {
         let sql = """
         SELECT m.session_id, m.time_created,
                json_extract(m.data, '$.modelID'),
@@ -82,15 +77,11 @@ enum OpenCodeDB {
           FROM message m
          WHERE json_extract(m.data, '$.role') = 'assistant'
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            if let stmt { sqlite3_finalize(stmt) }
-            return []
-        }
+        let stmt = try UsageSQLite.prepare(sql, database: db)
         defer { sqlite3_finalize(stmt) }
 
         var rows: [MessageRow] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try UsageSQLite.next(stmt) {
             guard let sessionId = text(stmt, 0) else { continue }
             // opencode 落库口径（getUsage）：input 已减 cache（净输入）；output 已减 reasoning。
             // app 统一口径是 reasoning ⊂ output（同 Codex），故 output 补回 reasoning，否则
@@ -133,17 +124,12 @@ enum OpenCodeDB {
         return rows
     }
 
-    private static func loadSessions(_ db: OpaquePointer) -> [String: SessionInfo] {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT id, title, parent_id FROM session", -1, &stmt, nil) == SQLITE_OK,
-              let stmt else {
-            if let stmt { sqlite3_finalize(stmt) }
-            return [:]
-        }
+    private static func loadSessions(_ db: OpaquePointer) throws -> [String: SessionInfo] {
+        let stmt = try UsageSQLite.prepare("SELECT id, title, parent_id FROM session", database: db)
         defer { sqlite3_finalize(stmt) }
 
         var map: [String: SessionInfo] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try UsageSQLite.next(stmt) {
             guard let id = text(stmt, 0) else { continue }
             map[id] = SessionInfo(title: text(stmt, 1) ?? "", parentId: text(stmt, 2))
         }
@@ -190,36 +176,28 @@ public struct OpenCodeProvider: UsageProvider {
     public init() {}
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
+        try ScanContext.checkCancellation()
         let path = OpenCodeDB.dbPath
-        guard let meta = OpenCodeDB.metadata(dbPath: path) else { return [] }
+        guard try UsageSQLite.sourceExists(path: path) else { return [] }
+        let meta = try UsageSQLite.Snapshot.capture(path: path)
 
+        let records: [FileDailyRecord]
         if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size) {
-
-        // v0.3.33：明细落进持久账本（详情页从此读账本，源被清理/锁住也能展开）。
-        // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的快路径也要写，
-        // 否则第二轮起明细就不再更新（首扫时数据源没就绪的 provider 会永远空着）。
-        await Self.storeDetails(OpenCodeDetailScanner.shared)
-            return entry.records
+            records = entry.records
+        } else {
+            records = OpenCodeDB.dailyRecords(from: try OpenCodeDB.load(dbPath: path).messages, providerId: id)
         }
-        let records = OpenCodeDB.dailyRecords(from: OpenCodeDB.load(dbPath: path).messages, providerId: id)
-        await FileMtimeCache.shared.store(
-            FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records))
-
-
-        // v0.3.33：明细落进持久账本（详情页从此读账本，源被清理/锁住也能展开）。
-        // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的快路径也要写，
-        // 否则第二轮起明细就不再更新（首扫时数据源没就绪的 provider 会永远空着）。
-        await Self.storeDetails(OpenCodeDetailScanner.shared)
-        return records
-    }
-
-    /// 把 scanner 的全量明细写进账本（合成 key，每轮覆盖）。
-    private static func storeDetails(_ scanner: OpenCodeDetailScanner) async {
-        let details = await scanner.allDetails()
-        guard !details.isEmpty else { return }
-        await FileMtimeCache.shared.store(FileCacheEntry(
+        let details = try await OpenCodeDetailScanner.shared.allDetails()
+        try meta.verifyUnchanged(path: path)
+        var entries = [FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)]
+        entries.append(FileCacheEntry(
             filePath: "usagebar://detail-ledger/opencode", mtime: Date(), size: details.count,
             records: [], details: details))
+        try ScanContext.checkCancellation()
+        guard await FileMtimeCache.shared.storeBatch(entries) else {
+            try ScanContext.checkCancellation()
+            throw ScanFailure.readFailed
+        }
+        return records
     }
-
 }

@@ -18,13 +18,17 @@ import usageBarCore
 /// 带按文件 mtime 的内存缓存（缓存的是「原始事件 + meta」，窗口无关）；差分 / 归窗在 `detail()` 里做，
 /// 因为 fork 基线依赖跨文件的处理顺序。
 public actor CodexDetailScanner {
-    public static let shared = CodexDetailScanner()
-    public init() {}
+    public static let shared = CodexDetailScanner(
+        checkpointDirectory: UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"))
+    private let checkpoints: ScanCheckpointStore
+    public init(checkpointDirectory: URL? = nil) {
+        checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
+    }
 
     /// 一条 token_count：累计 `total_token_usage` + 单次 `last_token_usage`（可能缺）+ 当时模型。
     private typealias Ev = CodexTokenEvent
 
-    private struct Meta {
+    private struct Meta: Codable {
         let ownId: String
         let forkedFromId: String?
         let isSubagent: Bool
@@ -34,18 +38,37 @@ public actor CodexDetailScanner {
         let lastActivity: Date
     }
 
-    private struct FileParse {
+    private struct FileParse: Codable {
         let events: [Ev]
+        // Preserve the main reader's distinct outer-type/literal-prefilter semantics.
+        let mainEvents: [Ev]
         let meta: Meta
     }
 
     private struct CacheEntry {
-        let mtime: Date
-        let size: Int
+        let snapshot: ScanFileSnapshot
         let parse: FileParse
     }
 
     private var cache: [String: CacheEntry] = [:]
+
+    /// A single complete parse feeds both projections. The main reader still owns its
+    /// original first-five-lines metadata and lineage calculation; this only shares IO/JSON.
+    func mainEvents(url: URL) throws -> [CodexTokenEvent] {
+        try parsedFile(url: url).mainEvents
+    }
+
+    private func parsedFile(url: URL) throws -> FileParse {
+        let m = try ScanFileSnapshot.capture(at: url)
+        if let cached = cache[url.path], cached.snapshot == m {
+            ScanContext.current?.cacheHit()
+            return cached.parse
+        }
+        let parsed = try parse(url: url)
+        try m.verifyUnchanged(at: url)
+        cache[url.path] = CacheEntry(snapshot: m, parse: parsed)
+        return parsed
+    }
 
     // MARK: - 对外入口
 
@@ -55,12 +78,12 @@ public actor CodexDetailScanner {
     /// 参数化后同一套差分算法可被同款 rollout 格式的 provider 共用。
     public func detail(providerId: String, root: URL, requirePath: String? = nil,
                        window: TimeWindow,
-                       weekStartMonday: Bool = true, now: Date = Date()) async -> ProviderDetail {
+                       weekStartMonday: Bool = true, now: Date = Date()) async throws -> ProviderDetail {
         // 文件名 `rollout-{ISO时间}-{uuid}` 字典序 == 时间序 → 父会话一定排在它的 fork 之前。
-        let files = allFiles(root: root, requirePath: requirePath)
+        let files = try allFiles(root: root, requirePath: requirePath)
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         let inWindow = DailyAggregator.windowPredicate(window, weekStartMonday: weekStartMonday, now: now)
-        let threadNames = loadThreadNames(sessionsDir: root)   // sessionId → Codex 侧栏标题
+        let threadNames = try loadThreadNames(sessionsDir: root)   // sessionId → Codex 侧栏标题
 
         var sessionFinal: [String: CodexUsage] = [:]   // ownId → 历史最大累计（fork baseline 用）
         var hero = TokenBreakdown(); var heroCost = 0.0
@@ -70,22 +93,27 @@ public actor CodexDetailScanner {
         var sessMeta: [String: Meta] = [:]
 
         for url in files {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let m = FileMetadata.read(at: path) else { continue }
+            let m = try ScanFileSnapshot.capture(at: url)
 
             let fp: FileParse
-            if let c = cache[path], c.mtime == m.mtime, c.size == m.size {
+            if let c = cache[path], c.snapshot == m {
+                ScanContext.current?.cacheHit()
                 fp = c.parse
             } else {
-                guard let parsed = parse(url: url) else { continue }
-                cache[path] = CacheEntry(mtime: m.mtime, size: m.size, parse: parsed)
+                let parsed = try parse(url: url)
+                try m.verifyUnchanged(at: url)
+                cache[path] = CacheEntry(snapshot: m, parse: parsed)
                 fp = parsed
             }
+            guard !fp.events.isEmpty else { continue }
             let meta = fp.meta
             let sid = meta.ownId.isEmpty ? path : meta.ownId
 
             let (deltas, maxTotal) = Self.lineage(fp, sessionFinal: sessionFinal)
             for d in deltas {
+                try ScanContext.checkCancellation()
                 let date = DailyAggregator.dateString(for: d.ts)
                 guard inWindow(date) else { continue }
                 let tb = Self.breakdown(d.delta)
@@ -145,10 +173,17 @@ public actor CodexDetailScanner {
     /// 重复计成新增（同事机实测 2~2.5 倍虚高）。所以这里整体扫一遍、按文件名时间序处理，
     /// 与主行口径逐字一致。
     public func allDetails(providerId: String, root: URL,
-                           requirePath: String? = nil) async -> [FileDetailRecord] {
-        let files = allFiles(root: root, requirePath: requirePath)
+                           requirePath: String? = nil) async throws -> [FileDetailRecord] {
+        let files = try allFiles(root: root, requirePath: requirePath)
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        let threadNames = loadThreadNames(sessionsDir: root)
+        let threadNames = try loadThreadNames(sessionsDir: root)
+        return try allDetails(providerId: providerId, files: files, threadNames: threadNames)
+    }
+
+    /// The provider supplies one immutable dependency-group list for both totals and details.
+    /// Do not enumerate here: a concurrently created or damaged unrelated session must not
+    /// change this group's input or prevent its confirmed result from being committed.
+    func allDetails(providerId: String, files: [URL], threadNames: [String: String]) throws -> [FileDetailRecord] {
 
         var sessionFinal: [String: CodexUsage] = [:]
         var acc: [String: TokenBreakdown] = [:]        // key = session|model|date
@@ -157,22 +192,27 @@ public actor CodexDetailScanner {
         var lastAt: [String: Date] = [:]
 
         for url in files {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let m = FileMetadata.read(at: path) else { continue }
+            let m = try ScanFileSnapshot.capture(at: url)
 
             let fp: FileParse
-            if let c = cache[path], c.mtime == m.mtime, c.size == m.size {
+            if let c = cache[path], c.snapshot == m {
+                ScanContext.current?.cacheHit()
                 fp = c.parse
             } else {
-                guard let parsed = parse(url: url) else { continue }
-                cache[path] = CacheEntry(mtime: m.mtime, size: m.size, parse: parsed)
+                let parsed = try parse(url: url)
+                try m.verifyUnchanged(at: url)
+                cache[path] = CacheEntry(snapshot: m, parse: parsed)
                 fp = parsed
             }
+            guard !fp.events.isEmpty else { continue }
             let meta = fp.meta
             let sid = meta.ownId.isEmpty ? path : meta.ownId
 
             let (deltas, maxTotal) = Self.lineage(fp, sessionFinal: sessionFinal)
             for d in deltas {
+                try ScanContext.checkCancellation()
                 let date = DailyAggregator.dateString(for: d.ts)
                 let model = d.model.isEmpty ? meta.firstModel : d.model
                 let key = "\(sid)\u{0}\(model)\u{0}\(date)"
@@ -235,17 +275,17 @@ public actor CodexDetailScanner {
 
     /// `root`（sessions 目录）+ 同级 `archived_sessions/`，按文件名去重。
     /// ⚠️ 必须与主行同一份清单：主行扫了归档、明细没扫，「列表总量 = 详情合计」立刻不成立。
-    private func allFiles(root: URL, requirePath: String?) -> [URL] {
-        CodexRolloutFiles.list(sessionsDir: root, requirePath: requirePath).map(\.url)
+    private func allFiles(root: URL, requirePath: String?) throws -> [URL] {
+        try CodexRolloutFiles.list(sessionsDir: root, requirePath: requirePath).map(\.url)
     }
 
     /// Codex 会话正经标题源：`~/.codex/session_index.jsonl`（每行 `{id, thread_name, updated_at}`，
     /// 与 Codex Desktop 侧栏同一份）。返回 sessionId → thread_name。每次 `detail()` 现读、始终最新。
-    private func loadThreadNames(sessionsDir: URL) -> [String: String] {
+    func loadThreadNames(sessionsDir: URL) throws -> [String: String] {
         let url = sessionsDir.deletingLastPathComponent().appendingPathComponent("session_index.jsonl")
         guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
         var map: [String: String] = [:]
-        try? JSONLReader.forEachLine(at: url) { obj in
+        try JSONLReader.forEachLine(at: url) { obj in
             if let id = obj["id"] as? String,
                let name = (obj["thread_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !name.isEmpty {
@@ -266,8 +306,13 @@ public actor CodexDetailScanner {
         "function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output",
     ]
 
-    private func parse(url: URL) -> FileParse? {
+    private func parse(url: URL) throws -> FileParse {
+        let snapshot = try ScanFileSnapshot.capture(at: url)
+        // Derived output only: leave old checkpoints and the historical ledger untouched.
+        if let saved = try checkpoints.load(kind: "codex-combined-events", source: url, snapshot: snapshot,
+                                            version: 2, as: FileParse.self) { return saved }
         var events: [Ev] = []
+        var mainEvents: [Ev] = []
         var ownId = ""; var forkedFrom: String? = nil; var isSub = false
         var title: String? = nil; var cwd: String? = nil
         var currentModel = ""; var firstModel = ""
@@ -282,7 +327,22 @@ public actor CodexDetailScanner {
         var inputTs: [String] = []
         var prevEnd: String? = nil
 
-        try? JSONLReader.forEachLine(at: url) { obj in
+        try JSONLReader.forEachDecodedLine(at: url) { obj, rawLineContains in
+            // Parse token fields once, but apply each old reader's own selection rule.
+            // Main accepts payload.type without requiring an outer event_msg; details do not.
+            let tokenEvent: Ev?
+            if let payload = obj["payload"] as? [String: Any],
+               (payload["type"] as? String) == "token_count",
+               let info = payload["info"] as? [String: Any],
+               let usage = info["total_token_usage"] as? [String: Any],
+               let tsStr = obj["timestamp"] as? String,
+               let ts = ISODateParser.parse(tsStr) {
+                let last = (info["last_token_usage"] as? [String: Any]).map(CodexProvider.usageVector)
+                tokenEvent = Ev(ts: ts, total: CodexProvider.usageVector(usage), last: last)
+                // A JSON-escaped token_count string historically passes detail parsing but
+                // may not match main's byte needle. Check only candidate events, lazily.
+                if rawLineContains(CodexProvider.lineNeedle) { mainEvents.append(tokenEvent!) }
+            } else { tokenEvent = nil }
             guard let type = obj["type"] as? String,
                   let payload = obj["payload"] as? [String: Any] else { return }
             switch type {
@@ -325,13 +385,8 @@ public actor CodexDetailScanner {
                             title = String(t.prefix(60))
                         }
                     }
-                } else if pt == "token_count",
-                          let info = payload["info"] as? [String: Any],
-                          let usage = info["total_token_usage"] as? [String: Any],
-                          let tsStr = obj["timestamp"] as? String,
-                          let ts = ISODateParser.parse(tsStr) {
+                } else if pt == "token_count", let tokenEvent {
                     // 与 CodexProvider.parseRawEvents 同一解析（含 total_tokens 回退、last 可缺）
-                    let last = (info["last_token_usage"] as? [String: Any]).map(CodexProvider.usageVector)
                     var genMillis: Int? = nil
                     if let first = genTs.min(), let end = genTs.max() {
                         let start = inputTs.filter { $0 <= first }.max() ?? prevEnd
@@ -342,9 +397,9 @@ public actor CodexDetailScanner {
                         genTs.removeAll()
                         prevEnd = end
                     }   // 没有新生成内容 = 重复的用量事件，不计时，缓冲留着
-                    events.append(Ev(ts: ts, total: CodexProvider.usageVector(usage), last: last,
-                                     model: currentModel, genMillis: genMillis))
-                    lastTs = max(lastTs, ts)
+                    events.append(Ev(ts: tokenEvent.ts, total: tokenEvent.total,
+                                     last: tokenEvent.last, model: currentModel, genMillis: genMillis))
+                    lastTs = max(lastTs, tokenEvent.ts)
                 }
 
             default:
@@ -352,9 +407,11 @@ public actor CodexDetailScanner {
             }
         }
 
-        guard !events.isEmpty else { return nil }
         let meta = Meta(ownId: ownId, forkedFromId: forkedFrom, isSubagent: isSub,
                         title: title, cwd: cwd, firstModel: firstModel, lastActivity: lastTs)
-        return FileParse(events: events, meta: meta)
+        let parsed = FileParse(events: events, mainEvents: mainEvents, meta: meta)
+        try snapshot.verifyUnchanged(at: url)
+        try checkpoints.save(parsed, kind: "codex-combined-events", source: url, snapshot: snapshot, version: 2)
+        return parsed
     }
 }

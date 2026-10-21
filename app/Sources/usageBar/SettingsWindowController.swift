@@ -9,6 +9,7 @@ final class SettingsWindowController: NSObject {
     static let shared = SettingsWindowController()
 
     private var window: NSWindow?
+    weak var viewModel: UsageViewModel?
 
     private override init() { super.init() }
 

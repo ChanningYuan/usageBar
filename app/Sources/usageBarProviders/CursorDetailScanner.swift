@@ -39,19 +39,20 @@ public actor CursorDetailScanner {
     private var cache: CacheEntry?
 
     public func detail(window: TimeWindow, weekStartMonday: Bool = true,
-                       now: Date = Date()) async -> ProviderDetail {
-        Self.compose(snapshots: load(), window: window,
+                       now: Date = Date()) async throws -> ProviderDetail {
+        Self.compose(snapshots: try load(), window: window,
                      weekStartMonday: weekStartMonday, now: now)
     }
 
     /// 全量明细 → 写进持久账本（v0.3.33）。
     /// ⚠️ Cursor **无会话维度**（本地 mirror 没有 conversationId）→ `sessionId` 留空，
     /// 详情页「按会话」区本就不渲染（`spec.hasSessions == false`）。
-    public func allDetails() async -> [FileDetailRecord] {
-        load().map { s in
+    public func allDetails() async throws -> [FileDetailRecord] {
+        try load().map { s in
+            try ScanContext.checkCancellation()
             // Snapshot 只保留日界串（同 (时间戳,模型) 已收敛成终值），
             // lastActivity 取该日 00:00 —— Cursor 无会话区，这个字段不参与任何展示。
-            FileDetailRecord(provider: "cursor", date: s.date, sessionId: "", title: "",
+            return FileDetailRecord(provider: "cursor", date: s.date, sessionId: "", title: "",
                              model: s.model,
                              lastActivity: .distantPast,
                              tokens: s.tokens)
@@ -90,24 +91,26 @@ public actor CursorDetailScanner {
 
     // MARK: - 读 mirror（按 mtime 缓存，窗口切换只重聚合、不重解析）
 
-    private func load() -> [Snapshot] {
+    private func load() throws -> [Snapshot] {
+        try ScanContext.checkCancellation()
         let path = CursorProvider.mirrorFilePath
-        guard let meta = FileMetadata.read(at: path) else { return [] }
+        guard try UsageSQLite.sourceExists(path: path) else { return [] }
+        let meta = try ScanFileSnapshot.capture(at: URL(fileURLWithPath: path))
         if let c = cache, c.mtime == meta.mtime, c.size == meta.size { return c.snapshots }
 
-        let snaps = Self.parse(mirrorPath: path)
+        let snaps = try Self.parse(mirrorPath: path)
+        try meta.verifyUnchanged(at: URL(fileURLWithPath: path))
         cache = CacheEntry(mtime: meta.mtime, size: meta.size, snapshots: snaps)
         return snaps
     }
 
     /// 解析 mirror → 同 `(时间戳, 模型)` 取终值的快照表。
     /// **与 `CursorProvider.aggregate` 的收敛口径必须一致**，否则详情页对不上主行。
-    static func parse(mirrorPath: String) -> [Snapshot] {
-        guard FileManager.default.fileExists(atPath: mirrorPath) else { return [] }
+    static func parse(mirrorPath: String) throws -> [Snapshot] {
         let url = URL(fileURLWithPath: mirrorPath)
 
         var best: [String: Snapshot] = [:]
-        try? JSONLReader.forEachLine(at: url) { obj in
+        try JSONLReader.forEachLine(at: url) { obj in
             guard let tsStr = obj["timestamp"] as? String,
                   let ts = ISODateParser.parse(tsStr) else { return }
             let model = (obj["model"] as? String) ?? ""

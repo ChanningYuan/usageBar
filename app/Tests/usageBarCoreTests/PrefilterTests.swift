@@ -73,7 +73,7 @@ final class PrefilterTests: XCTestCase {
 
     // MARK: - Codex 对拍（合成 fixture）
 
-    func testCodexParityWithSyntheticFixture() {
+    func testCodexParityWithSyntheticFixture() throws {
         let url = writeTemp("codex", [
             #"{"timestamp":"2026-08-11T10:00:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":6,"reasoning_output_tokens":0,"total_tokens":16}},"rate_limits":{}}}"#,
             #"{"timestamp":"2026-08-11T10:00:30.000Z","payload":{"type":"agent_message","message":"上游把 token_count 改了"}}"#,
@@ -81,8 +81,8 @@ final class PrefilterTests: XCTestCase {
             #"{"timestamp":"2026-08-11T10:02:00.000Z","payload":{"type":"user_message","message":"hello"}}"#,
         ])
         let p = CodexProvider()
-        let withNeedle = p.parseRawEvents(url: url)
-        let without = p.parseRawEvents(url: url, lineNeedle: nil)
+        let withNeedle = try p.parseRawEvents(url: url)
+        let without = try p.parseRawEvents(url: url, lineNeedle: nil)
         XCTAssertEqual(withNeedle.count, without.count, "预筛开/关事件数必须一致")
         XCTAssertEqual(withNeedle.map(\.total.total), without.map(\.total.total))
         XCTAssertEqual(withNeedle.map(\.total.cached), without.map(\.total.cached))
@@ -98,22 +98,22 @@ final class PrefilterTests: XCTestCase {
             throw XCTSkip("提速计时需显式开启 USAGEBAR_PREFILTER_SPEED=1")
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        func timeIt(_ block: () -> Void) -> Double {
-            let t0 = Date(); block(); return Date().timeIntervalSince(t0)
+        func timeIt(_ block: () throws -> Void) rethrows -> Double {
+            let t0 = Date(); try block(); return Date().timeIntervalSince(t0)
         }
 
-        let claudeFiles = JSONLReader.findFiles(under: home.appendingPathComponent(".claude/projects")) {
+        let claudeFiles = try JSONLReader.findFiles(under: home.appendingPathComponent(".claude/projects")) {
             $0.pathExtension == "jsonl"
         }
-        let cNew = timeIt { for u in claudeFiles { _ = try? ClaudeTranscriptParser.parse(url: u, classify: { _ in "c" }) } }
-        let cOld = timeIt { for u in claudeFiles { _ = try? ClaudeTranscriptParser.parse(url: u, classify: { _ in "c" }, lineNeedle: nil) } }
+        let cNew = try timeIt { for u in claudeFiles { _ = try ClaudeTranscriptParser.parse(url: u, classify: { _ in "c" }) } }
+        let cOld = try timeIt { for u in claudeFiles { _ = try ClaudeTranscriptParser.parse(url: u, classify: { _ in "c" }, lineNeedle: nil) } }
 
-        let codexFiles = JSONLReader.findFiles(under: home.appendingPathComponent(".codex/sessions")) {
+        let codexFiles = try JSONLReader.findFiles(under: home.appendingPathComponent(".codex/sessions")) {
             $0.pathExtension == "jsonl" && $0.lastPathComponent.hasPrefix("rollout-")
         }
         let p = CodexProvider()
-        let xNew = timeIt { for u in codexFiles { _ = p.parseRawEvents(url: u) } }
-        let xOld = timeIt { for u in codexFiles { _ = p.parseRawEvents(url: u, lineNeedle: nil) } }
+        let xNew = try timeIt { for u in codexFiles { _ = try p.parseRawEvents(url: u) } }
+        let xOld = try timeIt { for u in codexFiles { _ = try p.parseRawEvents(url: u, lineNeedle: nil) } }
 
         print(String(format: "[speed] Claude(%d文件): 预筛 %.1fs vs 全解析 %.1fs = %.1fx",
                      claudeFiles.count, cNew, cOld, cOld / max(cNew, 0.001)))
@@ -133,32 +133,32 @@ final class PrefilterTests: XCTestCase {
 
         // Claude Code transcripts
         let claudeRoot = home.appendingPathComponent(".claude/projects")
-        let claudeFiles = JSONLReader.findFiles(under: claudeRoot) { $0.pathExtension == "jsonl" }
+        let claudeFiles = try JSONLReader.findFiles(under: claudeRoot) { $0.pathExtension == "jsonl" }
         var claudeMismatch: [String] = []
         for url in claudeFiles {
-            let a = (try? ClaudeTranscriptParser.parse(url: url, classify: { _ in "claude-code" })) ?? []
-            let b = (try? ClaudeTranscriptParser.parse(url: url, classify: { _ in "claude-code" }, lineNeedle: nil)) ?? []
+            let a = try ClaudeTranscriptParser.parse(url: url, classify: { _ in "claude-code" })
+            let b = try ClaudeTranscriptParser.parse(url: url, classify: { _ in "claude-code" }, lineNeedle: nil)
             let k: (FileDailyRecord, FileDailyRecord) -> Bool = { "\($0.provider)|\($0.date)" < "\($1.provider)|\($1.date)" }
             if a.sorted(by: k) != b.sorted(by: k) { claudeMismatch.append(url.lastPathComponent) }
         }
-        XCTAssertTrue(claudeMismatch.isEmpty, "Claude 对拍不一致: \(claudeMismatch)")
+        XCTAssertTrue(claudeMismatch.isEmpty, "Claude 对拍不一致文件数: \(claudeMismatch.count)")
 
         // Codex rollouts
         let codexRoot = home.appendingPathComponent(".codex/sessions")
-        let codexFiles = JSONLReader.findFiles(under: codexRoot) {
+        let codexFiles = try JSONLReader.findFiles(under: codexRoot) {
             $0.pathExtension == "jsonl" && $0.lastPathComponent.hasPrefix("rollout-")
         }
         let p = CodexProvider()
         var codexMismatch: [String] = []
         for url in codexFiles {
-            let a = p.parseRawEvents(url: url)
-            let b = p.parseRawEvents(url: url, lineNeedle: nil)
+            let a = try p.parseRawEvents(url: url)
+            let b = try p.parseRawEvents(url: url, lineNeedle: nil)
             if a.map({ "\($0.ts.timeIntervalSince1970)|\($0.total.total)|\($0.total.cached)" })
                 != b.map({ "\($0.ts.timeIntervalSince1970)|\($0.total.total)|\($0.total.cached)" }) {
                 codexMismatch.append(url.lastPathComponent)
             }
         }
-        XCTAssertTrue(codexMismatch.isEmpty, "Codex 对拍不一致: \(codexMismatch)")
+        XCTAssertTrue(codexMismatch.isEmpty, "Codex 对拍不一致文件数: \(codexMismatch.count)")
         print("[parity] Claude \(claudeFiles.count) 文件 / Codex \(codexFiles.count) 文件 全部一致")
     }
 }

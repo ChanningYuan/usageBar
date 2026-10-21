@@ -6,7 +6,7 @@ import usageBarCore
 /// 来源：`~/.qwenworkcn/logs/sessions/**/segments/*.jsonl` 中的
 /// `type == "model.response.completed"` 事件。`turn.finished` 也带 token 汇总，
 /// 但它是整轮汇总，和逐请求事件同时相加会重复统计，所以明确忽略。
-struct QwenWorkUsageEvent: Sendable, Equatable {
+struct QwenWorkUsageEvent: Sendable, Equatable, Codable {
     let sessionId: String
     let requestId: String
     let timestamp: Date
@@ -30,9 +30,8 @@ struct QwenWorkUsageEvent: Sendable, Equatable {
 /// 主列表和详情页都只调用这里，避免一边读 transcript、一边读 segment 后出现合计不一致。
 enum QwenWorkSegmentParser {
     /// 只接受 `<session-id>/segments/*.jsonl`，排除同一 logs 根下的 runs 等其它诊断日志。
-    static func files(under root: URL) -> [URL] {
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-        return JSONLReader.findFiles(under: root) { url in
+    static func files(under root: URL) throws -> [URL] {
+        return try JSONLReader.findFiles(under: root) { url in
             url.pathExtension == "jsonl"
                 && url.deletingLastPathComponent().lastPathComponent == "segments"
         }
@@ -117,7 +116,8 @@ enum QwenWorkSegmentParser {
 /// 同一会话重启后可能新增 segment 文件；如果尾部 completed 被重放，只按单文件去重仍会虚高。
 /// 主列表与详情页共享这个 store，因此二者不仅共用 parser，也共用跨文件去重后的事件集合。
 actor QwenWorkEventStore {
-    static let shared = QwenWorkEventStore()
+    static let shared = QwenWorkEventStore(checkpointDirectory:
+        UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints"))
 
     private struct CacheEntry {
         let mtime: Date
@@ -126,29 +126,47 @@ actor QwenWorkEventStore {
     }
 
     private var cache: [String: CacheEntry] = [:]
+    private let checkpoints: ScanCheckpointStore
 
-    func events(under root: URL) -> [QwenWorkUsageEvent] {
+    init(checkpointDirectory: URL? = nil) {
+        checkpoints = ScanCheckpointStore(directory: checkpointDirectory)
+    }
+
+    func events(under root: URL) throws -> [QwenWorkUsageEvent] {
+        try ScanContext.checkCancellation()
         var combined: [QwenWorkUsageEvent] = []
 
-        for url in QwenWorkSegmentParser.files(under: root).sorted(by: { $0.path < $1.path }) {
+        for url in try QwenWorkSegmentParser.files(under: root).sorted(by: { $0.path < $1.path }) {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let meta = FileMetadata.read(at: path) else { continue }
+            let meta = try ScanFileSnapshot.capture(at: url)
             if let cached = cache[path],
                cached.mtime == meta.mtime, cached.size == meta.size {
                 combined.append(contentsOf: cached.events)
+                ScanContext.current?.cacheHit()
                 continue
             }
 
-            let parsed = (try? QwenWorkSegmentParser.parseFile(url: url)) ?? []
+            let parsed: [QwenWorkUsageEvent]
+            if let saved = try checkpoints.load(kind: "qwen-segments", source: url, snapshot: meta,
+                                                version: 2, as: [QwenWorkUsageEvent].self) {
+                parsed = saved
+            } else {
+                parsed = try QwenWorkSegmentParser.parseFile(url: url)
+                try meta.verifyUnchanged(at: url)
+                try checkpoints.save(parsed, kind: "qwen-segments", source: url, snapshot: meta, version: 2)
+            }
             cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, events: parsed)
             combined.append(contentsOf: parsed)
         }
 
         var seen = Set<String>()
-        return combined
+        ScanContext.current?.setStage(.aggregating)
+        return try combined
             .sorted { $0.timestamp < $1.timestamp }
             .filter { event in
-                seen.insert("\(event.sessionId)\u{0}\(event.requestId)").inserted
+                try ScanContext.checkCancellation()
+                return seen.insert("\(event.sessionId)\u{0}\(event.requestId)").inserted
             }
     }
 
@@ -186,7 +204,7 @@ public struct QwenWorkProvider: UsageProvider {
     private let detailScanner: QwenWorkDetailScanner
 
     public init(
-        sessionsRoot: URL = FileManager.default.homeDirectoryForCurrentUser
+        sessionsRoot: URL = UsageRuntime.sourceHomeDirectory
             .appendingPathComponent(".qwenworkcn/logs/sessions"),
         ledger: FileMtimeCache = .shared,
         detailScanner: QwenWorkDetailScanner = .shared
@@ -197,7 +215,8 @@ public struct QwenWorkProvider: UsageProvider {
     }
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
-        let events = await QwenWorkEventStore.shared.events(under: sessionsRoot)
+        try ScanContext.checkCancellation()
+        let events = try await QwenWorkEventStore.shared.events(under: sessionsRoot)
         // UsageViewModel 的主列表以 FileMtimeCache.allEntries() 为持久账本，
         // provider 返回值只用于调试计时。因此每个真实请求必须同时写入账本。
         //
@@ -210,10 +229,16 @@ public struct QwenWorkProvider: UsageProvider {
         // 见 QwenWorkDetailScanner.allDetails 的说明）。此前明细是一条每轮按现存日志整份重算的合成记录，
         // 千问办公清理旧日志后（本机 2026-09-17 最早只剩 9/08）旧明细被覆盖掉，8/14 主列表 158,565 / 明细 98,587。
         let counted = events.filter { $0.tokens.total > 0 }
-        let details = await detailScanner.detailRecords(for: counted)
-        for (event, detail) in zip(counted, details) {
-            await ledger.store(Self.ledgerEntry(from: event, detail: detail, sessionsRoot: sessionsRoot))
+        // Include zero-token activity in the private credit-matching context, never in token totals.
+        let details = try await detailScanner.detailRecords(for: events)
+        for (event, detail) in zip(events, details) where event.tokens.total > 0 {
+            try ScanContext.checkCancellation()
+            guard await ledger.store(Self.ledgerEntry(from: event, detail: detail, sessionsRoot: sessionsRoot)) else {
+                try ScanContext.checkCancellation()
+                throw ScanFailure.readFailed
+            }
         }
+        try ScanContext.checkCancellation()
         // 退役旧的整份明细记录（与上面逐请求的明细重复，留着详情页会算两遍）。每轮都删，幂等。
         await ledger.removeEntry(forPath: "usagebar://detail-ledger/qwen-work")
         // v0.3.42：删掉旧版本留下的「只有主列表数、没有明细」的请求记录，让主列表与详情页一致。
@@ -226,6 +251,7 @@ public struct QwenWorkProvider: UsageProvider {
         await ledger.remove { entry in
             entry.filePath.hasPrefix(requestLedgerPrefix) && !entry.records.isEmpty && entry.details.isEmpty
         }
+        try await detailScanner.confirmCreditContext(events: events, details: details)
         return Self.dailyRecords(from: counted)
     }
 

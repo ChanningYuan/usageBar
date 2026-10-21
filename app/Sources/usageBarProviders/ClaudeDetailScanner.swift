@@ -43,7 +43,7 @@ public actor ClaudeDetailScanner {
     /// 单个 transcript 的**会话索引**——只有标题和请求 ID，不含任何 token 数据。
     ///
     /// 给「只要标题 / 只要请求 ID」的调用方用（当前是 Qoder CLI）。存在的理由见 `index(url:)`。
-    public struct TranscriptIndex: Sendable {
+    public struct TranscriptIndex: Sendable, Codable {
         /// sessionId → 已按优先级解析好的会话标题（解析不出标题的会话不入表）
         public let titles: [String: String]
         /// 该文件用到的全部上游 request_id。
@@ -75,20 +75,23 @@ public actor ClaudeDetailScanner {
                        requirePath: String? = nil,
                        excludePath: String? = nil,
                        window: TimeWindow,
-                       weekStartMonday: Bool = true, now: Date = Date()) async -> ProviderDetail {
+                       weekStartMonday: Bool = true, now: Date = Date()) async throws -> ProviderDetail {
+        try ScanContext.checkCancellation()
         var units: [Unit] = []
         var metas: [String: SessionMeta] = [:]
 
-        for url in allFiles(root: root, includeHidden: includeHidden,
+        for url in try allFiles(root: root, includeHidden: includeHidden,
                             requirePath: requirePath, excludePath: excludePath) {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let meta = FileMetadata.read(at: path) else { continue }
+            let meta = try ScanFileSnapshot.capture(at: url)
 
             let fp: FileParse
             if let c = cache[path], c.mtime == meta.mtime, c.size == meta.size {
                 fp = c.parse
             } else {
-                fp = parse(url: url)
+                fp = try parse(url: url)
+                try meta.verifyUnchanged(at: url)
                 cache[path] = CacheEntry(mtime: meta.mtime, size: meta.size, parse: fp)
             }
 
@@ -123,9 +126,10 @@ public actor ClaudeDetailScanner {
     /// `attachSource`：Claude Code 才需要区分官方直连 / 中转代理（详情页「按来源」区）。
     /// 其余复用本解析器的 provider（Cowork / Qoder CLI）传 false，`source` 存 nil。
     nonisolated public static func detailRecords(url: URL, providerId: String,
-                                                 attachSource: Bool) -> [FileDetailRecord] {
-        let fp = parseTranscript(url: url)
-        return fp.units.map { u in
+                                                 attachSource: Bool) throws -> [FileDetailRecord] {
+        let fp = try parseTranscript(url: url)
+        return try fp.units.map { u in
+            try ScanContext.checkCancellation()
             let m = fp.metas[u.sessionId]
             return FileDetailRecord(
                 provider: providerId, date: u.date, sessionId: u.sessionId,
@@ -170,10 +174,11 @@ public actor ClaudeDetailScanner {
     ///
     /// ⚠️ `requestIds` 的收集时机刻意放在所有 token 判据**之前**，与 v0.3.33 的
     /// `QoderCliProvider.requestIds(in:)` 口径逐字一致——合并解析趟数不允许顺手改动 token 数字。
-    nonisolated public static func index(url: URL) -> TranscriptIndex {
-        let fp = parseTranscript(url: url)
+    nonisolated public static func index(url: URL) throws -> TranscriptIndex {
+        let fp = try parseTranscript(url: url)
         return TranscriptIndex(
-            titles: fp.metas.compactMapValues { meta in
+            titles: try fp.metas.compactMapValues { meta in
+                try ScanContext.checkCancellation()
                 let t = resolvedTitle(meta)
                 return t.isEmpty ? nil : t
             },
@@ -197,9 +202,8 @@ public actor ClaudeDetailScanner {
 
     /// 列出该源下的所有 transcript。源由调用方给（见 `detail(providerId:root:...)` 的说明）。
     private func allFiles(root: URL, includeHidden: Bool,
-                          requirePath: String?, excludePath: String?) -> [URL] {
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-        return JSONLReader.findFiles(under: root, includeHidden: includeHidden) { url in
+                          requirePath: String?, excludePath: String?) throws -> [URL] {
+        return try JSONLReader.findFiles(under: root, includeHidden: includeHidden) { url in
             guard url.pathExtension == "jsonl" else { return false }
             if let req = requirePath, !url.path.contains(req) { return false }
             if let exc = excludePath, url.path.contains(exc) { return false }
@@ -209,11 +213,12 @@ public actor ClaudeDetailScanner {
 
     // MARK: - 单文件解析（窗口无关）
 
-    private func parse(url: URL) -> FileParse { Self.parseTranscript(url: url) }
+    private func parse(url: URL) throws -> FileParse { try Self.parseTranscript(url: url) }
 
     /// 纯解析（无状态，可从 actor 外调用）。实例方法 `parse` 与账本入口 `detailRecords` 共用它，
     /// 保证「主扫盘写账本」和「详情页兜底重扫」两条路径逐字同口径。
-    nonisolated fileprivate static func parseTranscript(url: URL) -> FileParse {
+    nonisolated fileprivate static func parseTranscript(url: URL) throws -> FileParse {
+        try ScanContext.checkCancellation()
         var acc: [String: Unit] = [:]          // key = source|session|model|date
         var metas: [String: SessionMeta] = [:]
         var seenIds = Set<String>()
@@ -235,7 +240,7 @@ public actor ClaudeDetailScanner {
         var maxOutputOf: [String: Int] = [:]            // message.id → 各行 output_tokens 最大值
         var pendingTiming: [String: String] = [:]       // 计入了 token 的 message.id → 归账 key
 
-        try? JSONLReader.forEachLine(at: url) { obj in
+        try JSONLReader.forEachLine(at: url) { obj in
             let lineTs = obj["timestamp"] as? String
             let startOfThisLine = prevLineTs
             defer { if let lineTs { prevLineTs = lineTs } }

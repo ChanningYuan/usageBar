@@ -26,7 +26,7 @@ import Foundation
 ///     stale-regression 检测）。旧口径在这里靠峰值跟踪，行为一致。
 ///
 /// 事件按 (时间戳, 文件顺序) 稳定排序：replay 段全落在同一秒，不稳定排序会把单调序列打乱成假回落。
-public struct CodexUsage: Sendable, Equatable {
+public struct CodexUsage: Codable, Sendable, Equatable {
     public var input: Int       // input_tokens（含 cached）
     public var cached: Int      // cached_input_tokens（input 子集）
     public var output: Int      // output_tokens（含 reasoning）
@@ -48,7 +48,7 @@ public struct CodexUsage: Sendable, Equatable {
 }
 
 /// 一条 `token_count` 事件（解析后）。`last == nil` = 日志里没有 `last_token_usage`（未知旧格式）。
-public struct CodexTokenEvent: Sendable {
+public struct CodexTokenEvent: Codable, Sendable {
     public let ts: Date
     public let total: CodexUsage
     public let last: CodexUsage?

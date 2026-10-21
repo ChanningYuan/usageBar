@@ -211,6 +211,8 @@ struct ProviderDetailView: View {
                     }
                     quotaExtras(snap)
                 }
+                .confirmsFirstResult(QuotaReadEvidence.isTrusted(snap)
+                    ? viewModel.presentationEvidence(for: providerId, kind: .quota) : nil, model: viewModel)
             } else if let err = snap?.error {
                 quotaBox { quotaNoteRow(QuotaFormat.errorText(err, source: snap?.sourceLabel), action: nil) }
             }
@@ -600,6 +602,8 @@ struct ProviderDetailView: View {
             CacheRing(ratio: spec.hasTokens ? ringRate(d.tokens) : nil,
                       accent: accent, track: pal.track, text: pal.text, sub: pal.text3)
         }
+        .confirmsFirstResult(d.tokens.total > 0 || (spec.costUnit == .itemizedCredits && d.costAvailable) || d.credits?.hasValue == true
+            ? viewModel.presentationEvidence(for: providerId, kind: .usage) : nil, model: viewModel)
     }
 
     /// 缓存命中率口径由声明表给（`.ofTotal` Claude 系 / `.ofInput` Codex 系）。

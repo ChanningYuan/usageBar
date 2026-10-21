@@ -25,15 +25,14 @@ public struct CoworkProvider: UsageProvider {
     public init() {}
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        try ScanContext.checkCancellation()
+        let home = UsageRuntime.sourceHomeDirectory
         let root = home.appendingPathComponent(
             "Library/Application Support/Claude/local-agent-mode-sessions"
         )
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-
         // 只认 transcript：路径含 /.claude/projects/ 的 jsonl。
         // 排除 audit.jsonl（不在 projects 里、无 usage）和子 agent 的 /subagents/。
-        let jsonlFiles = JSONLReader.findFiles(under: root, includeHidden: true) { url in
+        let jsonlFiles = try JSONLReader.findFiles(under: root, includeHidden: true) { url in
             url.pathExtension == "jsonl"
                 && url.path.contains("/.claude/projects/")
                 && !url.path.contains("/subagents/")
@@ -41,8 +40,9 @@ public struct CoworkProvider: UsageProvider {
 
         var allRecords: [FileDailyRecord] = []
         for url in jsonlFiles {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let meta = FileMetadata.read(at: path) else { continue }
+            let meta = try ScanFileSnapshot.capture(at: url)
 
             // 命中缓存还要自检「主列表合计 = 明细合计」，不等就按新口径重算一次（v0.3.41，同 Claude Code）。
             if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size),
@@ -54,12 +54,17 @@ public struct CoworkProvider: UsageProvider {
 
             // v0.3.33：扫盘顺带落明细，详情页改读账本（issue #8 根治）
             // v0.3.41：主列表的数直接由明细汇总（同 Claude Code），两边来自同一次解析。
-            let details = ClaudeDetailScanner.detailRecords(
+            let details = try ClaudeDetailScanner.detailRecords(
                 url: url, providerId: "cowork", attachSource: false)
             let records = ClaudeDetailScanner.dailyRecords(from: details, provider: "cowork")
+            try meta.verifyUnchanged(at: url)
+            try ScanContext.checkCancellation()
             let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size,
                                        records: records, details: details)
-            await FileMtimeCache.shared.store(entry)
+            guard await FileMtimeCache.shared.store(entry) else {
+                try ScanContext.checkCancellation()
+                throw ScanFailure.readFailed
+            }
             allRecords.append(contentsOf: records)
         }
 

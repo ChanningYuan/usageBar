@@ -97,7 +97,7 @@ final class CodexArchivedSessionsTests: XCTestCase {
         try FileManager.default.copyItem(at: b, to: staleCopy)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: staleCopy.path)
 
-        let files = CodexRolloutFiles.list(sessionsDir: sessions)
+        let files = try CodexRolloutFiles.list(sessionsDir: sessions)
         XCTAssertEqual(files.map { $0.url.lastPathComponent },
                        ["rollout-2026-08-11T10-00-00-aaaa.jsonl", "rollout-2026-08-12T11-00-00-bbbb.jsonl"])
         XCTAssertTrue(files[0].url.path.contains("/archived_sessions/"))

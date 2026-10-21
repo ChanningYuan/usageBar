@@ -31,7 +31,7 @@ public struct CursorProvider: UsageProvider {
     public init() {}
 
     private var stateDbPath: String {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = UsageRuntime.sourceHomeDirectory
         return home
             .appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
             .path
@@ -40,8 +40,8 @@ public struct CursorProvider: UsageProvider {
     /// mirror 文件：Cursor API 返回的逐次用量事件，按 key 覆盖存这里。
     /// static —— `CursorDetailScanner` 要读同一份文件，路径不能两处各写各的。
     static var mirrorFilePath: String {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/usageBar/cursor-usage-capture.jsonl")
+        UsageRuntime.stateDirectory
+            .appendingPathComponent("cursor-usage-capture.jsonl")
             .path
     }
 
@@ -51,26 +51,27 @@ public struct CursorProvider: UsageProvider {
     /// 数据经 FileMtimeCache 进入持久账本（与其它 provider 一致，否则聚合读不到 Cursor）。
     /// 联网拉取由 `refreshFromNetwork()` 单独触发（见 docs/0510-Cursor接入/cursor-refresh-latency.md 方案 B）。
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
+        try ScanContext.checkCancellation()
         let path = mirrorPath
-        guard let meta = FileMetadata.read(at: path) else { return [] }
-
+        guard try UsageSQLite.sourceExists(path: path) else { return [] }
+        let meta = try ScanFileSnapshot.capture(at: URL(fileURLWithPath: path))
+        let records: [FileDailyRecord]
         if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size) {
-
-        // v0.3.33：明细落进持久账本（详情页从此读账本，源被清理/锁住也能展开）。
-        // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的快路径也要写，
-        // 否则第二轮起明细就不再更新（首扫时数据源没就绪的 provider 会永远空着）。
-        await Self.storeDetails(CursorDetailScanner.shared)
-            return entry.records
+            records = entry.records
+        } else {
+            records = try aggregateFromMirror()
         }
-        let records = aggregateFromMirror()
-        let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)
-        await FileMtimeCache.shared.store(entry)
-
-
-        // v0.3.33：明细落进持久账本（详情页从此读账本，源被清理/锁住也能展开）。
-        // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的快路径也要写，
-        // 否则第二轮起明细就不再更新（首扫时数据源没就绪的 provider 会永远空着）。
-        await Self.storeDetails(CursorDetailScanner.shared)
+        let details = try await CursorDetailScanner.shared.allDetails()
+        try meta.verifyUnchanged(at: URL(fileURLWithPath: path))
+        let entries = [
+            FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records),
+            FileCacheEntry(filePath: "usagebar://detail-ledger/cursor", mtime: Date(), size: details.count,
+                           records: [], details: details)
+        ]
+        guard await FileMtimeCache.shared.storeBatch(entries) else {
+            try ScanContext.checkCancellation()
+            throw ScanFailure.readFailed
+        }
         return records
     }
 
@@ -79,49 +80,57 @@ public struct CursorProvider: UsageProvider {
     /// 经 FileMtimeCache（mirror mtime 变化触发 cache miss）重新解析。
     /// 返回是否真正写入了新数据（mirror 有变化）。
     @discardableResult
-    public func refreshFromNetwork() async -> Bool {
-        return (try? await refreshFromAPI()) ?? false
+    public func refreshFromNetwork() async throws -> Bool {
+        try ScanContext.checkCancellation()
+        guard UsageRuntime.allowsNetwork else { return false }
+        do {
+            return try await refreshFromAPI()
+        } catch {
+            try ScanContext.checkCancellation()
+            let failure: ScanFailure
+            switch error {
+            case CursorAPIError.badStatus(401), CursorAPIError.badStatus(403): failure = .notLoggedIn
+            case CursorAPIError.badStatus: failure = .networkUnavailable
+            case CursorAPIError.noData: failure = .unsupportedFormat
+            default: failure = ScanFailure.classify(error)
+            }
+            ScanContext.current?.recordFailure(failure)
+            throw failure
+        }
     }
 
     // MARK: - 步骤 3-4：联网拉取 + mirror
 
     @discardableResult
     private func refreshFromAPI() async throws -> Bool {
-        guard let token = readAccessToken() else { return false }
-        guard let userId = CursorJWT.userId(fromJWT: token) else { return false }
+        try ScanContext.checkCancellation()
+        guard let token = try readAccessToken(), !token.isEmpty else { throw ScanFailure.notLoggedIn }
+        guard let userId = CursorJWT.userId(fromJWT: token) else { throw ScanFailure.notLoggedIn }
 
         let csv = try await CursorAPI.fetchUsageCSV(userId: userId, token: token)
-        let events = CursorCSV.parse(csv)
+        try ScanContext.checkCancellation()
+        let events = try CursorCSV.parse(csv)
+        // Empty is success only after the expected CSV schema was validated by the parser.
         guard !events.isEmpty else { return false }
 
         return try mergeIntoMirror(events)
     }
 
     /// 读本地 SQLite 的 cursorAuth/accessToken（read-only，不干扰 Cursor）
-    private func readAccessToken() -> String? {
-        let uri = "file:\(stateDbPath)?mode=ro"
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
-        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(db) }
-
+    private func readAccessToken() throws -> String? {
+        guard try UsageSQLite.sourceExists(path: stateDbPath) else { return nil }
+        return try UsageSQLite.read(path: stateDbPath) { db in
         let sql = "SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            if let stmt { sqlite3_finalize(stmt) }
-            return nil
-        }
+        let stmt = try UsageSQLite.prepare(sql, database: db)
         defer { sqlite3_finalize(stmt) }
 
-        guard sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) else {
+        guard try UsageSQLite.next(stmt), let cStr = sqlite3_column_text(stmt, 0) else {
             return nil
         }
         let raw = String(cString: cStr)
         // value 可能是带引号的 JSON 字符串，去掉首尾引号
         return raw.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        }
     }
 
     /// 把新事件并入 mirror：**按 key 覆盖的快照表**（v0.3.22 起；此前是「追加日志」）。
@@ -138,16 +147,24 @@ public struct CursorProvider: UsageProvider {
     /// 本机 mirror 里 2026-07-07 之前的 3,779,394 token 是**旧月抛号**的用量，服务端一条都不认。
     @discardableResult
     private func mergeIntoMirror(_ events: [CursorUsageEvent]) throws -> Bool {
+        try ScanContext.checkCancellation()
         var best: [String: (total: Int, line: String)] = [:]
         var order: [String] = []           // 保持首次出现顺序，避免每次把整个文件重排
         var existingLineCount = 0
 
-        if let existing = try? String(contentsOfFile: mirrorPath, encoding: .utf8) {
+        let mirrorURL = URL(fileURLWithPath: mirrorPath)
+        let oldSnapshot: ScanFileSnapshot?
+        if try UsageSQLite.sourceExists(path: mirrorPath) {
+            oldSnapshot = try ScanFileSnapshot.capture(at: mirrorURL)
+            let existing = try String(contentsOfFile: mirrorPath, encoding: .utf8)
             for raw in existing.split(separator: "\n") {
+                try ScanContext.checkCancellation()
                 let s = String(raw)
                 if s.isEmpty { continue }
                 existingLineCount += 1
-                guard let key = CursorUsageEvent.dedupeKey(fromJSONLine: s) else { continue }
+                guard let key = CursorUsageEvent.dedupeKey(fromJSONLine: s) else {
+                    throw ScanFailure.malformedData
+                }
                 let total = CursorUsageEvent.totalTokens(fromJSONLine: s)
                 if let cur = best[key] {
                     if total > cur.total { best[key] = (total, s) }   // 同 key 取终值
@@ -156,12 +173,13 @@ public struct CursorProvider: UsageProvider {
                     order.append(key)
                 }
             }
-        }
+        } else { oldSnapshot = nil }
 
         // 存量收敛：同 key 的多份中间快照被折叠 → 行数变少 = 文件需要重写
         var changed = best.count != existingLineCount
 
         for ev in events {
+            try ScanContext.checkCancellation()
             let key = ev.dedupeKey
             if let cur = best[key] {
                 if ev.totalTokens > cur.total {
@@ -177,8 +195,14 @@ public struct CursorProvider: UsageProvider {
         guard changed else { return false }
 
         let dir = (mirrorPath as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let lines = order.compactMap { best[$0]?.line }
+        if let oldSnapshot {
+            try oldSnapshot.verifyUnchanged(at: mirrorURL)
+        } else if try UsageSQLite.sourceExists(path: mirrorPath) {
+            throw ScanFailure.sourceChanged
+        }
+        try ScanContext.checkCancellation()
         try (lines.joined(separator: "\n") + "\n").write(toFile: mirrorPath, atomically: true, encoding: .utf8)
         return true
     }
@@ -191,11 +215,11 @@ public struct CursorProvider: UsageProvider {
     /// 这样**存量被污染的 mirror 在读取时就自动修正** —— 用户升级后即使还没联网刷新过
     /// （mirror 尚未被 `mergeIntoMirror` 重写），主行数字也已经是对的。**因此不需要迁移脚本。**
     /// 双保险的另一半在写入侧，两边缺一不可。
-    private func aggregateFromMirror() -> [FileDailyRecord] {
-        guard FileManager.default.fileExists(atPath: mirrorPath) else { return [] }
+    private func aggregateFromMirror() throws -> [FileDailyRecord] {
         let url = URL(fileURLWithPath: mirrorPath)
         var objs: [[String: Any]] = []
-        try? JSONLReader.forEachLine(at: url) { objs.append($0) }
+        try JSONLReader.forEachLine(at: url) { objs.append($0) }
+        try ScanContext.checkCancellation()
         return Self.aggregate(objects: objs, provider: id)
     }
 
@@ -233,15 +257,6 @@ public struct CursorProvider: UsageProvider {
         return dailyTotals.map { (date, token) in
             FileDailyRecord(provider: provider, date: date, token: token, cachedToken: dailyCached[date] ?? 0)
         }
-    }
-
-    /// 把 scanner 的全量明细写进账本（合成 key，每轮覆盖）。
-    private static func storeDetails(_ scanner: CursorDetailScanner) async {
-        let details = await scanner.allDetails()
-        guard !details.isEmpty else { return }
-        await FileMtimeCache.shared.store(FileCacheEntry(
-            filePath: "usagebar://detail-ledger/cursor", mtime: Date(), size: details.count,
-            records: [], details: details))
     }
 
 }

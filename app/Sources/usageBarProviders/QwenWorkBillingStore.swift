@@ -285,14 +285,14 @@ public actor QwenWorkBillingStore {
     private var lastWebSyncAt: Date?
     private var cachedWebToken: QwenWorkWebTokenRecord?
     private var loaded = false
+    private var localReadFailure: ScanFailure?
+    private var localSaveFailure: ScanFailure?
     private var refreshInFlight = false
     private var lastRefreshAt: Date?
     private var lastError: RateLimitError?
 
     public static var defaultPath: URL {
-        let base = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("usageBar", isDirectory: true)
+        return UsageRuntime.stateDirectory
             .appendingPathComponent("qwen-work-billings.json")
     }
 
@@ -343,6 +343,16 @@ public actor QwenWorkBillingStore {
 
     func cachedHistory() -> QwenWorkCreditHistory {
         loadIfNeeded()
+        return QwenWorkCreditHistory(ledger: ledger, isAvailable: webSynced, lastSyncAt: lastWebSyncAt)
+    }
+
+    /// Detail loading is local-only and must distinguish an unreadable history from no history.
+    func cachedHistoryForDetail() throws -> QwenWorkCreditHistory {
+        try ScanContext.checkCancellation()
+        loadIfNeeded()
+        if let localReadFailure { throw localReadFailure }
+        if let localSaveFailure { throw localSaveFailure }
+        try ScanContext.checkCancellation()
         return QwenWorkCreditHistory(ledger: ledger, isAvailable: webSynced, lastSyncAt: lastWebSyncAt)
     }
 
@@ -464,7 +474,9 @@ public actor QwenWorkBillingStore {
     /// - 30 秒内的重复调用直接复用缓存，避免“打开详情 + 主刷新”同时触发两次请求。
     @discardableResult
     public func refresh(now: Date = Date(), force: Bool = false, preciseMode: Bool = false) async -> Bool {
+        do { try ScanContext.checkCancellation() } catch { return false }
         loadIfNeeded()
+        do { try ScanContext.checkCancellation() } catch { return false }
         if !force, let lastRefreshAt, now.timeIntervalSince(lastRefreshAt) < 30 {
             return true
         }
@@ -473,14 +485,40 @@ public actor QwenWorkBillingStore {
         refreshInFlight = true
         defer { refreshInFlight = false }
 
-        let desktopOK = await refreshDesktopLine(now: now)
-        await refreshPlanCatalog(now: now)
-        webSession = await refreshWebLine(now: now, preciseMode: preciseMode)
-        // 网页线只要不是「有效」，本进程内的账单同步就作废：详情页不能拿旧账本冒充今日数字
-        if !webSession.isValid { webSynced = false }
-        if desktopOK { lastRefreshAt = now }
-        persist(updatedAt: now)
-        return desktopOK
+        do {
+            let (desktopOK, session) = try await Self.runRefreshLines(
+                desktop: { try await self.refreshDesktopLine(now: now) },
+                catalog: { try await self.refreshPlanCatalog(now: now) },
+                web: { try await self.refreshWebLine(now: now, preciseMode: preciseMode) })
+            try ScanContext.checkCancellation()
+            webSession = session
+            // 网页线只要不是「有效」，本进程内的账单同步就作废：详情页不能拿旧账本冒充今日数字
+            if !webSession.isValid { webSynced = false }
+            if desktopOK { lastRefreshAt = now }
+            persist(updatedAt: now)
+            return desktopOK
+        } catch {
+            // A cancelled read must not reopen browser authorization or re-save revoked credentials.
+            lastRefreshAt = nil
+            return false
+        }
+    }
+
+    /// Shared by the actual refresh and synthetic call-chain tests. Check each boundary,
+    /// including after an operation whose underlying API may ignore task cancellation.
+    static func runRefreshLines(
+        desktop: @Sendable () async throws -> Bool,
+        catalog: @Sendable () async throws -> Void,
+        web: @Sendable () async throws -> QwenWorkWebSession
+    ) async throws -> (Bool, QwenWorkWebSession) {
+        try ScanContext.checkCancellation()
+        let desktopOK = try await desktop()
+        try ScanContext.checkCancellation()
+        try await catalog()
+        try ScanContext.checkCancellation()
+        let session = try await web()
+        try ScanContext.checkCancellation()
+        return (desktopOK, session)
     }
 
     // MARK: 桌面线
@@ -499,19 +537,22 @@ public actor QwenWorkBillingStore {
         }
     }
 
-    private func refreshDesktopLine(now: Date) async -> Bool {
+    private func refreshDesktopLine(now: Date) async throws -> Bool {
+        try ScanContext.checkCancellation()
         var token = cachedToken ?? acquireToken()
         guard let first = token else {
             lastError = .credentialUnavailable
             return false
         }
         var result = await fetchDesktop(token: first)
+        try ScanContext.checkCancellation()
         if result.authFailed, cachedToken != nil {
             // 内存里的旧令牌可能已被 app 换掉：从磁盘重读一次再试
             cachedToken = nil
             if let fresh = acquireToken(), fresh != first {
                 token = fresh
                 result = await fetchDesktop(token: fresh)
+                try ScanContext.checkCancellation()
             }
         }
         if result.authFailed {
@@ -548,9 +589,12 @@ public actor QwenWorkBillingStore {
     }
 
     /// 套餐表是公开接口，一天拉一次够用（分母：免费 100 / Plus 200 / Pro 300 / 企业 150）。
-    private func refreshPlanCatalog(now: Date) async {
+    private func refreshPlanCatalog(now: Date) async throws {
+        try ScanContext.checkCancellation()
         if let at = planCatalogFetchedAt, now.timeIntervalSince(at) < 24 * 3600, !planCatalog.isEmpty { return }
-        guard case .success(let data) = await Self.requestJSON(Self.plansEndpoint, token: nil),
+        let result = await Self.requestJSON(Self.plansEndpoint, token: nil)
+        try ScanContext.checkCancellation()
+        guard case .success(let data) = result,
               let root = Self.json(data),
               let parsed = Self.parsePlanCatalog(root), !parsed.isEmpty else { return }
         planCatalog = parsed
@@ -559,11 +603,13 @@ public actor QwenWorkBillingStore {
 
     // MARK: 网页线
 
-    private func refreshWebLine(now: Date, preciseMode: Bool) async -> QwenWorkWebSession {
+    func refreshWebLine(now: Date, preciseMode: Bool) async throws -> QwenWorkWebSession {
+        try ScanContext.checkCancellation()
         guard preciseMode else { return .off }
 
         // 1) usageBar 自己的钥匙串缓存
         if cachedWebToken == nil { cachedWebToken = QwenWorkWebTokenKeychain.load() }
+        try ScanContext.checkCancellation()
         var record = cachedWebToken
         if let r = record, !QwenWorkJWT.isUsable(r.token, now: now) { record = nil }
 
@@ -573,7 +619,9 @@ public actor QwenWorkBillingStore {
             if let until = QwenWorkChromeBackoff.deniedUntil(now: now) {
                 return .authDenied(until: until)
             }
+            try ScanContext.checkCancellation()
             let outcome = ChromeCookieReader.qwenWorkToken(now: now)
+            try ScanContext.checkCancellation()
             importOutcome = outcome
             switch outcome {
             case .token(let token) where QwenWorkJWT.isUsable(token, now: now):
@@ -598,6 +646,7 @@ public actor QwenWorkBillingStore {
 
         // 3) 打账单
         let result = await Self.requestJSON(Self.billingsEndpoint, token: record.token)
+        try ScanContext.checkCancellation()
         switch result {
         case .success(let data):
             guard let root = Self.json(data), let rows = Self.parseBillings(root) else {
@@ -622,6 +671,7 @@ public actor QwenWorkBillingStore {
     private static func json(_ data: Data) -> Any? { try? JSONSerialization.jsonObject(with: data) }
 
     private static func requestJSON(_ endpoint: String, token: String?, userAgent: String = "usageBar") async -> FetchResult {
+        do { try ScanContext.checkCancellation() } catch { return .failure }
         guard let url = URL(string: endpoint) else { return .failure }
         var req = URLRequest(url: url, timeoutInterval: 12)
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -629,6 +679,7 @@ public actor QwenWorkBillingStore {
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
+            try ScanContext.checkCancellation()
             guard let http = response as? HTTPURLResponse else { return .failure }
             switch http.statusCode {
             case 200: break
@@ -644,7 +695,7 @@ public actor QwenWorkBillingStore {
     /// QwenWorkCN Electron safeStorage：auth-v2.dat / auth.dat +
     /// 钥匙串 `QwenWorkCN Safe Storage`。解密算法与 QoderWork 完全相同，复用已审计实现。
     private func acquireToken() -> String? {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
+        let dir = UsageRuntime.sourceHomeDirectory
             .appendingPathComponent("Library/Application Support/QwenWorkCN")
         let files = ["auth-v2.dat", "auth.dat"].map { dir.appendingPathComponent($0) }
         guard files.contains(where: { FileManager.default.fileExists(atPath: $0.path) }),
@@ -871,6 +922,7 @@ public actor QwenWorkBillingStore {
         observedAt: Date = Date()
     ) {
         loadIfNeeded()
+        guard localReadFailure == nil else { return }
         webSynced = true
         lastWebSyncAt = observedAt
         let previousRecords = records.filter { $0.origin == origin }
@@ -918,30 +970,47 @@ public actor QwenWorkBillingStore {
     ///
     /// ⚠️ **不做 v1–v4 迁移是刻意的**：v1–v3 的流水把「积分过期」算成了消耗（且行里没有 `type` 可供判断），
     /// v4 的流水含同秒撞键产生的幽灵条目——两种坏数据都无法就地识别并剔除。
-    /// 服务端每次返回完整历史，弃用旧缓存下一次刷新就全回来了；保留错数据只会一直错下去。
+    /// 不兼容/损坏的文件不参与统计，但必须明确报错并保留原文件，不能把它当空账本覆盖。
     private func loadIfNeeded() {
         guard !loaded else { return }
-        loaded = true
-        guard let data = try? Data(contentsOf: fileURL) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let cache = try? decoder.decode(CacheFile.self, from: data),
-              cache.version == Self.cacheVersion
-        else { return }
-        accountFingerprint = cache.accountFingerprint
-        records = cache.records
-        ledger = cache.ledger
-        balance = cache.balance
-        wallets = cache.wallets
-        plan = cache.plan
-        accountQuota = cache.accountQuota
-        planCatalog = cache.planCatalog ?? [:]
-        planCatalogFetchedAt = cache.planCatalogFetchedAt
-        lastWebSyncAt = cache.lastWebSyncAt
+        do {
+            try ScanContext.checkCancellation()
+            guard try UsageSQLite.sourceExists(path: fileURL.path) else {
+                loaded = true
+                localReadFailure = nil
+                return
+            }
+            let snapshot = try ScanFileSnapshot.capture(at: fileURL)
+            let data = try Data(contentsOf: fileURL)
+            try ScanContext.checkCancellation()
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let cache = try decoder.decode(CacheFile.self, from: data)
+            guard cache.version == Self.cacheVersion else { throw ScanFailure.cacheIncompatible }
+            try snapshot.verifyUnchanged(at: fileURL)
+            try ScanContext.checkCancellation()
+            accountFingerprint = cache.accountFingerprint
+            records = cache.records
+            ledger = cache.ledger
+            balance = cache.balance
+            wallets = cache.wallets
+            plan = cache.plan
+            accountQuota = cache.accountQuota
+            planCatalog = cache.planCatalog ?? [:]
+            planCatalogFetchedAt = cache.planCatalogFetchedAt
+            lastWebSyncAt = cache.lastWebSyncAt
+            loaded = true
+            localReadFailure = nil
+        } catch {
+            let failure = error is DecodingError ? ScanFailure.cacheUnreadable : ScanFailure.classify(error)
+            localReadFailure = failure
+            ScanContext.current?.recordFailure(failure)
+        }
         // 不把 lastRefreshAt 设成缓存时间：启动后第一轮就该去刷新，而不是等 30 秒节流
     }
 
     private func persist(updatedAt: Date) {
+        guard localReadFailure == nil else { return }
         let file = CacheFile(
             version: Self.cacheVersion,
             updatedAt: updatedAt,
@@ -959,11 +1028,17 @@ public actor QwenWorkBillingStore {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(file) else { return }
-        try? FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try? data.write(to: fileURL, options: .atomic)
+        do {
+            try ScanContext.checkCancellation()
+            let data = try encoder.encode(file)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try ScanContext.checkCancellation()
+            try data.write(to: fileURL, options: .atomic)
+            localSaveFailure = nil
+        } catch {
+            localSaveFailure = ScanFailure.classify(error) == .cancelled ? .cancelled : .saveFailed
+            if let localSaveFailure { ScanContext.current?.recordFailure(localSaveFailure) }
+        }
     }
 }

@@ -27,11 +27,11 @@ final class TabSettings: ObservableObject {
     /// v0.3.13 的旧默认勾选集——迁移判定用（恰好等于它才自动补昨日）
     static let legacyDefaultChecked: Set<String> = ["today", "thisWeek", "thisMonth", "all"]
 
-    @Published var order: [String] { didSet { UserDefaults.standard.set(order, forKey: Keys.order) } }
-    @Published private(set) var checked: Set<String> { didSet { UserDefaults.standard.set(Array(checked), forKey: Keys.checked) } }
-    @Published var weekStartMonday: Bool { didSet { UserDefaults.standard.set(weekStartMonday, forKey: Keys.weekStart) } }
-    @Published var customLo: Date? { didSet { UserDefaults.standard.set(customLo, forKey: Keys.customLo) } }
-    @Published var customHi: Date? { didSet { UserDefaults.standard.set(customHi, forKey: Keys.customHi) } }
+    @Published var order: [String] { didSet { UsageRuntime.defaults.set(order, forKey: Keys.order) } }
+    @Published private(set) var checked: Set<String> { didSet { UsageRuntime.defaults.set(Array(checked), forKey: Keys.checked) } }
+    @Published var weekStartMonday: Bool { didSet { UsageRuntime.defaults.set(weekStartMonday, forKey: Keys.weekStart) } }
+    @Published var customLo: Date? { didSet { UsageRuntime.defaults.set(customLo, forKey: Keys.customLo) } }
+    @Published var customHi: Date? { didSet { UsageRuntime.defaults.set(customHi, forKey: Keys.customHi) } }
     /// 勾选超过上限时置 true 让 UI 闪一下提示；UI 消费后自行复位
     @Published var limitHit: Bool = false
 
@@ -45,7 +45,7 @@ final class TabSettings: ObservableObject {
     }
 
     private init() {
-        let d = UserDefaults.standard
+        let d = UsageRuntime.defaults
         // order：读回后补全缺失候选（未来加新周期也不丢）、去重、today 置顶
         var loaded = (d.array(forKey: Keys.order) as? [String]) ?? Self.allCandidates
         loaded = loaded.filter { Self.allCandidates.contains($0) }

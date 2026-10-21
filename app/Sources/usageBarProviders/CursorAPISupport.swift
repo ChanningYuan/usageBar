@@ -1,4 +1,5 @@
 import Foundation
+import usageBarCore
 
 // MARK: - JWT 解析
 
@@ -126,54 +127,71 @@ struct CursorUsageEvent {
 /// 列：Date, Cloud Agent ID, Automation ID, Kind, Model, Max Mode,
 ///     Input (w/ Cache Write), Input (w/o Cache Write), Cache Read, Output Tokens, Total Tokens, Cost
 enum CursorCSV {
-    static func parse(_ csv: String) -> [CursorUsageEvent] {
-        var rows = csv.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }).map(String.init)
-        guard rows.count >= 2 else { return [] }
+    /// Only a recognized header with no data rows is a trustworthy empty result.
+    /// A blank body, login page, changed schema or malformed row must not confirm zero usage.
+    static func parse(_ csv: String) throws -> [CursorUsageEvent] {
+        try ScanContext.checkCancellation()
+        var rows = csv.split(whereSeparator: { $0.isNewline }).map(String.init)
+        guard !rows.isEmpty else { throw ScanFailure.unsupportedFormat }
 
         // 第一行是表头，定位各列索引（防列序变化）
-        let header = parseLine(rows.removeFirst())
-        func idx(_ name: String) -> Int? { header.firstIndex(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) }
+        var headerRow = rows.removeFirst()
+        if headerRow.first == "\u{FEFF}" { headerRow.removeFirst() }
+        let header = try parseLine(headerRow).map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        func idx(_ name: String) throws -> Int {
+            let matches = header.indices.filter { header[$0] == name.lowercased() }
+            guard matches.count == 1, let index = matches.first else { throw ScanFailure.unsupportedFormat }
+            return index
+        }
 
-        let iDate = idx("Date")
-        let iModel = idx("Model")
-        let iInWith = idx("Input (w/ Cache Write)")
-        let iInNo = idx("Input (w/o Cache Write)")
-        let iCacheRead = idx("Cache Read")
-        let iOutput = idx("Output Tokens")
-        let iTotal = idx("Total Tokens")
-        let iCost = idx("Cost")
+        let iDate = try idx("Date")
+        let iModel = try idx("Model")
+        let iInWith = try idx("Input (w/ Cache Write)")
+        let iInNo = try idx("Input (w/o Cache Write)")
+        let iCacheRead = try idx("Cache Read")
+        let iOutput = try idx("Output Tokens")
+        let iTotal = try idx("Total Tokens")
+        let iCost = try idx("Cost")
 
         var events: [CursorUsageEvent] = []
         for row in rows {
-            let cols = parseLine(row)
-            guard !cols.isEmpty else { continue }
-            func col(_ i: Int?) -> String { (i.flatMap { $0 < cols.count ? cols[$0] : nil }) ?? "" }
-            func num(_ i: Int?) -> Int { Int(col(i).trimmingCharacters(in: .whitespaces)) ?? 0 }
+            try ScanContext.checkCancellation()
+            let cols = try parseLine(row)
+            guard cols.count == header.count else { throw ScanFailure.malformedData }
+            func num(_ i: Int) throws -> Int {
+                guard let value = Int(cols[i].trimmingCharacters(in: .whitespaces)), value >= 0 else {
+                    throw ScanFailure.malformedData
+                }
+                return value
+            }
 
-            let dateStr = col(iDate)
-            if dateStr.isEmpty { continue }
+            let dateStr = cols[iDate]
+            guard ISODateParser.parse(dateStr) != nil else { throw ScanFailure.malformedData }
             events.append(CursorUsageEvent(
                 timestampISO: dateStr,
-                model: col(iModel),
-                inputNoCache: num(iInNo),
-                inputWithCache: num(iInWith),
-                cacheRead: num(iCacheRead),
-                output: num(iOutput),
-                totalTokens: num(iTotal),
-                cost: col(iCost)
+                model: cols[iModel],
+                inputNoCache: try num(iInNo),
+                inputWithCache: try num(iInWith),
+                cacheRead: try num(iCacheRead),
+                output: try num(iOutput),
+                totalTokens: try num(iTotal),
+                cost: cols[iCost]
             ))
         }
+        try ScanContext.checkCancellation()
         return events
     }
 
     /// 解析一行 CSV，处理双引号包裹的字段。
-    private static func parseLine(_ line: String) -> [String] {
+    private static func parseLine(_ line: String) throws -> [String] {
         var result: [String] = []
         var field = ""
         var inQuotes = false
+        var closedQuote = false
         let chars = Array(line)
         var i = 0
         while i < chars.count {
+            if i.isMultiple(of: 4096) { try ScanContext.checkCancellation() }
             let c = chars[i]
             if inQuotes {
                 if c == "\"" {
@@ -181,21 +199,26 @@ enum CursorCSV {
                         field.append("\""); i += 1   // 转义的双引号
                     } else {
                         inQuotes = false
+                        closedQuote = true
                     }
                 } else {
                     field.append(c)
                 }
             } else {
                 if c == "\"" {
+                    guard field.isEmpty, !closedQuote else { throw ScanFailure.malformedData }
                     inQuotes = true
                 } else if c == "," {
                     result.append(field); field = ""
+                    closedQuote = false
                 } else {
+                    guard !closedQuote else { throw ScanFailure.malformedData }
                     field.append(c)
                 }
             }
             i += 1
         }
+        guard !inQuotes else { throw ScanFailure.malformedData }
         result.append(field)
         return result
     }

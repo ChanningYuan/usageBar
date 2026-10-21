@@ -49,7 +49,7 @@ public struct QoderRateLimitReader: Sendable {
     private static let endpoint = "https://openapi.qoder.sh/api/v2/quota/usage"
 
     private var appSupport: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        UsageRuntime.sourceHomeDirectory.appendingPathComponent("Library/Application Support")
     }
 
     /// ⚠️ 解密后凭证内存缓存（跨刷新复用）——不能每次刷新都读钥匙串解密，否则每 10 分钟弹一次授权框。

@@ -55,7 +55,7 @@ public struct QoderCliProvider: UsageProvider {
     private let cache: FileMtimeCache
 
     public init(projectsDir: URL? = nil, segmentsRoot: URL? = nil, cache: FileMtimeCache = .shared) {
-        self.projectsDir = projectsDir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".qoder/projects")
+        self.projectsDir = projectsDir ?? UsageRuntime.sourceHomeDirectory.appendingPathComponent(".qoder/projects")
         self.segmentsRoot = segmentsRoot ?? QoderCliSegmentSource.defaultRoot
         self.cache = cache
     }
@@ -64,7 +64,7 @@ public struct QoderCliProvider: UsageProvider {
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
         // 独立补齐积分，不让 token 门禁、mtime 命中或旧源缺字段挡住积分采集。
-        await QoderCreditsReader.refresh(root: projectsDir, ledger: cache)
+        try await QoderCreditsReader.refresh(root: projectsDir, ledger: cache)
         var allRecords: [FileDailyRecord] = []
 
         // ── 计量口径（v0.3.35）：**只统计有持久化会话的调用** ────────────────────
@@ -90,11 +90,12 @@ public struct QoderCliProvider: UsageProvider {
         var persistedSessions = Set<String>()      // 有 transcript 的会话（v0.3.35 的计量判据）
         var projectsDirReadable = false
         if FileManager.default.fileExists(atPath: projectsDir.path) {
-            let jsonlFiles = JSONLReader.findFiles(under: projectsDir) { $0.pathExtension == "jsonl" }
+            let jsonlFiles = try JSONLReader.findFiles(under: projectsDir) { $0.pathExtension == "jsonl" }
             projectsDirReadable = !jsonlFiles.isEmpty
             for url in jsonlFiles {
+                try ScanContext.checkCancellation()
                 let path = url.path
-                guard let meta = FileMetadata.read(at: path) else { continue }
+                let meta = try ScanFileSnapshot.capture(at: url)
 
                 // transcript 文件名就是 sessionId
                 persistedSessions.insert((path as NSString).lastPathComponent
@@ -102,7 +103,17 @@ public struct QoderCliProvider: UsageProvider {
 
                 // ⚠️ 这一趟必须在 mtime 缓存 lookup **之前**：命中缓存的文件下面会直接 continue，
                 // 放到后面会让「标题索引」在文件没变的那些轮里恒为空 —— 表现就是标题时有时无。
-                let index = ClaudeDetailScanner.index(url: url)
+                let checkpoints = ScanCheckpointStore(directory: cache === FileMtimeCache.shared
+                    ? UsageRuntime.stateDirectory.appendingPathComponent("scan-checkpoints") : nil)
+                let index: ClaudeDetailScanner.TranscriptIndex
+                if let saved = try checkpoints.load(kind: "qoder-cli-index", source: url, snapshot: meta,
+                                                     version: 1, as: ClaudeDetailScanner.TranscriptIndex.self) {
+                    index = saved
+                } else {
+                    index = try ClaudeDetailScanner.index(url: url)
+                    try meta.verifyUnchanged(at: url)
+                    try checkpoints.save(index, kind: "qoder-cli-index", source: url, snapshot: meta, version: 1)
+                }
                 seenRequestIds.formUnion(index.requestIds)
                 sessionTitles.merge(index.titles) { _, new in new }
 
@@ -112,12 +123,14 @@ public struct QoderCliProvider: UsageProvider {
                     continue
                 }
 
-                let records = (try? parseFile(url: url)) ?? []
+                let records = try parseFile(url: url)
                 // v0.3.33：扫盘顺带落明细，详情页改读账本（issue #8 根治）
-                let details = ClaudeDetailScanner.detailRecords(
+                let details = try ClaudeDetailScanner.detailRecords(
                     url: url, providerId: "qoder-cli", attachSource: false)
                 let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size,
                                            records: records, details: details)
+                try meta.verifyUnchanged(at: url)
+                try ScanContext.checkCancellation()
                 await cache.store(entry)
                 allRecords.append(contentsOf: records)
             }
@@ -126,12 +139,13 @@ public struct QoderCliProvider: UsageProvider {
         // ── 源② segments 诊断日志（v0.3.33 新增，issue #8）────────────────
         // `--no-session-persistence` 的桥接/非交互调用只在这里留 token 真值。
         // ⚠️ 跨源去重：同一请求若已被源① 计过（持久化会话两边都写），这里必须跳过，否则翻倍。
-        let scan = await QoderCliSegmentStore.shared.scan(under: segmentsRoot)
+        let scan = try await QoderCliSegmentStore.shared.scan(under: segmentsRoot)
         var segTotals: [String: Int] = [:]
         var segCached: [String: Int] = [:]
         for e in scan.events where e.tokens.total > 0
             && !seenRequestIds.contains(e.requestId)
             && persistedSessions.contains(e.sessionId) {     // v0.3.35：只记有持久化会话的
+            try ScanContext.checkCancellation()
             segTotals[e.date, default: 0] += e.tokens.total
             segCached[e.date, default: 0] += e.tokens.cacheRead
             // 一请求一条账本 key：同一请求被多个 segment 重放时覆盖同一条、不翻倍；
@@ -145,6 +159,7 @@ public struct QoderCliProvider: UsageProvider {
                             token: segTotals[date] ?? 0, cachedToken: segCached[date] ?? 0)
         })
 
+        try ScanContext.checkCancellation()
         await Self.purgeNonPersistedLedger(cache: cache, persistedSessions: persistedSessions,
                                            projectsDirReadable: projectsDirReadable,
                                            projectsDirExists: FileManager.default

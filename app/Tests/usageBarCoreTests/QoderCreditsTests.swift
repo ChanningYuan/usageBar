@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import usageBarCore
 @testable import usageBarProviders
 
@@ -72,7 +73,7 @@ final class QoderCreditsTests: XCTestCase {
                   to: "project/session-A.jsonl", under: root)
         try write([shared, response("child", credits: 0.25)], to: "project/session-A/subagents/agent-a.jsonl", under: root)
         try write([shared], to: "project/session-A/subagents/agent-b.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 4)
         XCTAssertEqual(d.credits?.recordedRequests, 3)
@@ -104,7 +105,7 @@ final class QoderCreditsTests: XCTestCase {
         for entry in restored.entries { await second.store(entry) }
         try FileManager.default.removeItem(at: file)
         try write([response("one"), response("two", credits: 0.75)], to: "rotated/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: second)
+        try await QoderCreditsReader.refresh(root: root, ledger: second)
         let d = await detail(second)
         XCTAssertEqual(d.credits?.amount, 2)
         XCTAssertEqual(d.credits?.recordedRequests, 2)
@@ -122,7 +123,7 @@ final class QoderCreditsTests: XCTestCase {
                        response("negative", credits: -1), response("zero", credits: 0)]
         var decoy = response("decoy", credits: 999); decoy["type"] = "user"; records.append(decoy)
         try write(records, to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.credits?.recordedRequests, 1)
         XCTAssertEqual(d.credits?.missingRequests, 5)
@@ -132,13 +133,36 @@ final class QoderCreditsTests: XCTestCase {
         assertConsistent(d)
     }
 
+    func testCreditsOnlyZeroHasPresentableValueWithoutInventingTokenRecords() async throws {
+        let root = try workspace(), cache = FileMtimeCache()
+        try write([response("only-zero-credit", credits: 0, original: 0, tokens: 0)],
+                  to: "project/session-A.jsonl", under: root)
+        let provider = QoderCliProvider(projectsDir: root, segmentsRoot: root.appendingPathComponent("absent"), cache: cache)
+        let tokenRecords = try await provider.fetchDailyRecords()
+        let entries = await cache.allEntries()
+        let summary = QoderCreditsAggregator.aggregate(entries: entries, window: .all,
+            now: ISODateParser.parse("2026-09-22T08:00:00Z")!).credits
+        XCTAssertTrue(tokenRecords.isEmpty)
+        XCTAssertTrue(entries.flatMap(\.records).isEmpty)
+        XCTAssertEqual(summary?.label, "0.00 积分")
+        XCTAssertEqual(summary?.hasValue, true)
+        XCTAssertEqual(summary?.isPartial, false)
+        var presentation = FirstResultPresentation(providerIDs: ["qoder-cli"])
+        presentation.offer(provider: "qoder-cli", kind: .usage, round: 1, trigger: .startup)
+        XCTAssertFalse(presentation.hasPresented, "Even a real zero waits for the actual value view")
+        let evidence = try XCTUnwrap(presentation.evidence(provider: "qoder-cli", kind: .usage))
+        let visible = ResultVisibility(wasDrawn: true, windowVisible: true, windowUnoccluded: true,
+            windowMiniaturized: false, viewHidden: false, valueFullyVisible: true)
+        XCTAssertNotNil(presentation.confirm(evidence, visibility: visible))
+    }
+
     func testBillingFlagsAndOriginalCreditsDoNotInventCharges() async throws {
         let root = try workspace(), cache = FileMtimeCache()
         try write([response("free", credits: 3, original: 9, billable: false),
                    response("unknown", credits: 2, original: 4, billable: nil),
                    response("bad-flag", credits: 1, original: nil, billable: "true")],
                   to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 6) // credits 原值，既不加 original，也不把未计费改成 0。
         XCTAssertEqual(d.credits?.nonBillableRequests, 1)
@@ -155,7 +179,7 @@ final class QoderCreditsTests: XCTestCase {
         try write([response("amount", credits: 3)], to: "copy/session-A.jsonl", under: root)
         try write([response("owner", session: "session-B", credits: 2)], to: "project/session-B.jsonl", under: root)
         try write([response("path", session: "session-C")], to: "project/session-A/subagents/agent-c.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 0)
         XCTAssertEqual(d.credits?.conflictRequests, 3)
@@ -169,9 +193,9 @@ final class QoderCreditsTests: XCTestCase {
         let anonymous = response(nil, credits: 0.5, uuid: nil)
         try write([response(nil, messageId: "fallback-M"), response(nil, uuid: "fallback-U"), anonymous],
                   to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         try write([response(nil, credits: 0.25, at: "2026-09-22T07:00:00Z")], to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 3.25)
         XCTAssertEqual(d.credits?.weakIdentityRequests, 4)
@@ -183,7 +207,7 @@ final class QoderCreditsTests: XCTestCase {
         try write([response("one", credits: 99, stop: NSNull()), response("one", credits: 1.25, stop: "tool_use"),
                    response("one", credits: 1.25, stop: "tool_use"), response("two", credits: 0.75)],
                   to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 2)
         XCTAssertEqual(d.credits?.recordedRequests, 2)
@@ -199,7 +223,7 @@ final class QoderCreditsTests: XCTestCase {
         try write([response("before", credits: 0.1, at: iso.string(from: midnight.addingTimeInterval(-1))),
                    response("after", model: "second", credits: 0.2, at: iso.string(from: midnight.addingTimeInterval(1)))],
                   to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let today = await detail(cache, window: .today, now: now)
         let yesterday = await detail(cache, window: .yesterday, now: now)
         let all = await detail(cache)
@@ -213,17 +237,17 @@ final class QoderCreditsTests: XCTestCase {
     func testUnreadableAndMalformedFilesPreservePriorCreditsAndReportCoverage() async throws {
         let root = try workspace(), cache = FileMtimeCache()
         let file = try write([response("one")], to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         try FileManager.default.removeItem(at: file)
         // 同名目录模拟真实读取失败，避免权限测试因运行身份而假通过。
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         var d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 1.25)
         XCTAssertTrue(d.credits!.sourceIssues)
         try FileManager.default.removeItem(at: file)
         try Data("not-json\n".utf8).write(to: file)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 1.25)
         XCTAssertTrue(d.credits!.sourceIssues)
@@ -236,7 +260,7 @@ final class QoderCreditsTests: XCTestCase {
         // 与旧版 provider 相同的扫描入口，避免 macOS /var 与 /private/var 临时路径别名。
         let scannedFile = try XCTUnwrap(JSONLReader.findFiles(under: root) { $0.pathExtension == "jsonl" }.first)
         let metadata = try XCTUnwrap(FileMetadata.read(at: scannedFile.path))
-        let legacy = FileCacheEntry(filePath: scannedFile.path, mtime: metadata.mtime, size: metadata.size,
+        let legacy = try FileCacheEntry(filePath: scannedFile.path, mtime: metadata.mtime, size: metadata.size,
                                    records: [FileDailyRecord(provider: "qoder-cli", date: "2026-09-22", token: 30)],
                                    details: ClaudeDetailScanner.detailRecords(url: file, providerId: "qoder-cli", attachSource: false))
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any])
@@ -268,20 +292,20 @@ final class QoderCreditsTests: XCTestCase {
     func testRewrittenMessageCannotSilentlyReplaceConflictingHistoricalCredits() async throws {
         let root = try workspace(), cache = FileMtimeCache()
         let file = try write([response("one", credits: 1)], to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let originalMetadata = try XCTUnwrap(FileMetadata.read(at: file.path))
         try write([response("one", credits: 2)], to: "project/session-A.jsonl", under: root)
         try FileManager.default.setAttributes([.modificationDate: originalMetadata.mtime.addingTimeInterval(0.25)],
                                               ofItemAtPath: file.path)
         XCTAssertEqual(FileMetadata.read(at: file.path)?.size, originalMetadata.size)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let rewritten = await detail(cache)
         XCTAssertEqual(rewritten.credits?.conflictRequests, 1)
         try write([response("one", credits: 2), response("valid", credits: 0.5)],
                   to: "project/session-A.jsonl", under: root)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         try FileManager.default.removeItem(at: file)
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.credits?.amount, 0.5)
         XCTAssertEqual(d.credits?.conflictRequests, 1)
@@ -294,12 +318,12 @@ final class QoderCreditsTests: XCTestCase {
     func testCurrentCreditsDoNotClaimCoverageForOlderLogsInSameGroup() async throws {
         let root = try workspace(), cache = FileMtimeCache()
         let file = try write([response("one", credits: 1, tokens: 10)], to: "project/session-A.jsonl", under: root)
-        let details = ClaudeDetailScanner.detailRecords(url: file, providerId: "qoder-cli", attachSource: false)
+        let details = try ClaudeDetailScanner.detailRecords(url: file, providerId: "qoder-cli", attachSource: false)
         await cache.store(FileCacheEntry(filePath: "/deleted/old-transcript.jsonl", mtime: .distantPast,
                                          size: 0, records: [], details: details))
         await cache.store(FileCacheEntry(filePath: "/logs/.usagebar-request-ledger/session-A/old-request", mtime: .distantPast,
                                          size: 0, records: [], details: details))
-        await QoderCreditsReader.refresh(root: root, ledger: cache)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
         let d = await detail(cache)
         XCTAssertEqual(d.tokens.total, 20)
         XCTAssertEqual(d.credits?.amount, 1)
@@ -307,5 +331,99 @@ final class QoderCreditsTests: XCTestCase {
         XCTAssertTrue(d.models[0].credits!.isPartial)
         XCTAssertTrue(d.sessions[0].credits!.isPartial)
         assertConsistent(d)
+    }
+
+    func testFractionalMtimeCreditFileIsReusedAfterRealLedgerRestart() async throws {
+        let workspace = try workspace()
+        let root = workspace.appendingPathComponent("projects")
+        let ledgerURL = workspace.appendingPathComponent("ledger.json")
+        let source = try write([response("one", credits: 1.25)],
+                               to: "project/session-A.jsonl", under: root)
+        let requested = Date(timeIntervalSince1970: 1_800_000_000.125)
+        try FileManager.default.setAttributes([.modificationDate: requested], ofItemAtPath: source.path)
+        let actual = try ScanFileSnapshot.capture(at: source).mtime.timeIntervalSince1970
+        XCTAssertNotEqual(actual, actual.rounded(.down))
+        let cache = FileMtimeCache(persistenceURL: ledgerURL)
+        let first = ScanContext(providerID: "qoder-cli")
+        try await ScanContext.$current.withValue(first) {
+            try await QoderCreditsReader.refresh(root: root, ledger: cache)
+        }
+        XCTAssertGreaterThan(first.snapshot().bytesRead, 0)
+        await cache.saveToDisk()
+
+        let restarted = FileMtimeCache(persistenceURL: ledgerURL)
+        await restarted.loadFromDisk()
+        let second = ScanContext(providerID: "qoder-cli")
+        try await ScanContext.$current.withValue(second) {
+            try await QoderCreditsReader.refresh(root: root, ledger: restarted)
+        }
+        XCTAssertEqual(second.snapshot().bytesRead, 0, "A saved complete file must not be reparsed after restart")
+        XCTAssertEqual(second.snapshot().completedFiles, 0)
+        XCTAssertEqual(second.snapshot().cacheHits, 1)
+        let restored = await detail(restarted)
+        XCTAssertEqual(restored.credits?.amount, 1.25)
+        XCTAssertEqual(restored.credits?.recordedRequests, 1)
+    }
+
+    func testAnonymousIdentityUsesOriginalLineBytesIncludingWhitespaceAndCR() throws {
+        let root = try workspace()
+        let source = root.appendingPathComponent("session-A.jsonl")
+        let object = response(nil, credits: 0.5)
+        var line = Data(" \t".utf8)
+        line.append(try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+        line.append(Data(" \r".utf8))
+        var data = line
+        data.append(0x0A)
+        data.append(line) // Last line intentionally has no LF.
+        try data.write(to: source)
+        let expectedHash = SHA256.hash(data: line).map { String(format: "%02x", $0) }.joined()
+        let parsed = try QoderCreditsReader.parse(url: source)
+        XCTAssertEqual(Set(parsed.observations.map(\.requestKey)), [
+            "local:\(source.path):\(expectedHash):1", "local:\(source.path):\(expectedHash):2"
+        ])
+        let context = ScanContext(providerID: "qoder-cli")
+        let production = try ScanContext.$current.withValue(context) {
+            try QoderCreditsReader.parse(url: source)
+        }
+        XCTAssertEqual(production.observations, parsed.observations)
+    }
+
+    func testMalformedSubagentDoesNotReplaceConfirmedCreditObservations() async throws {
+        let root = try workspace()
+        let cache = FileMtimeCache()
+        let source = try write([response("one", credits: 1.25)],
+            to: "project/session-A/subagents/agent-a.jsonl", under: root)
+        try await QoderCreditsReader.refresh(root: root, ledger: cache)
+        let key = QoderCreditsReader.ledgerPrefix + source.path
+        let original = await cache.entry(forPath: key)
+        let second = try JSONSerialization.data(withJSONObject: response("two", credits: 5), options: [.sortedKeys])
+        var damaged = second
+        damaged.append(Data("\ntruncated-json\n".utf8))
+        try damaged.write(to: source)
+        let context = ScanContext(providerID: "qoder-cli")
+        do {
+            try await ScanContext.$current.withValue(context) {
+                try await QoderCreditsReader.refresh(root: root, ledger: cache)
+            }
+            XCTFail("Malformed production credit input must not return a partial success")
+        } catch { XCTAssertEqual(ScanFailure.classify(error), .malformedData) }
+        let retained = await cache.entry(forPath: key)
+        XCTAssertEqual(retained, original)
+        XCTAssertEqual(context.snapshot().malformedLines, 1)
+        XCTAssertFalse(context.canCommitCurrentRead)
+    }
+
+    func testMalformedTimestampCannotCommitPartialProductionCredits() throws {
+        let root = try workspace()
+        let source = try write([response("one"), response("bad", at: "invalid")],
+                               to: "session-A.jsonl", under: root)
+        let standalone = try QoderCreditsReader.parse(url: source)
+        XCTAssertEqual(standalone.observations.count, 1)
+        XCTAssertEqual(standalone.malformedRecords, 1)
+        let context = ScanContext(providerID: "qoder-cli")
+        XCTAssertThrowsError(try ScanContext.$current.withValue(context) {
+            try QoderCreditsReader.parse(url: source)
+        }) { error in XCTAssertEqual(ScanFailure.classify(error), .malformedData) }
+        XCTAssertFalse(context.canCommitCurrentRead)
     }
 }

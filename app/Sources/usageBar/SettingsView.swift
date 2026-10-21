@@ -11,6 +11,8 @@ final class SettingsNavigation: ObservableObject {
     /// 置 true 表示"打开设置后应展开并滚到时间周期标签段"；SettingsView 消费后复位。
     @Published var pendingFocusTimeTabs = false
     func requestFocusTimeTabs() { pendingFocusTimeTabs = true }
+    @Published var pendingRecordingProvider: String?
+    func requestFocusRecording(provider: String) { pendingRecordingProvider = provider }
 
     /// 置 true 表示"打开设置后应展开并滚到账号额度段"（从额度「去授权/去开启」入口跳来）。
     @Published var pendingFocusQuota = false
@@ -88,10 +90,14 @@ struct SettingsView: View {
                 .onChange(of: nav.pendingFocusQuota) { _, focus in
                     if focus { focusQuota(proxy) }
                 }
+                .onChange(of: nav.pendingRecordingProvider) { _, provider in
+                    if provider != nil { focusRecording(proxy) }
+                }
                 .onAppear {
                     // 窗口首次创建：SettingsView 才 appear，此时消费待聚焦请求
                     if nav.pendingFocusTimeTabs { focusTimeTabs(proxy) }
                     if nav.pendingFocusQuota { focusQuota(proxy) }
+                    if nav.pendingRecordingProvider != nil { focusRecording(proxy) }
                 }
             }
             Divider()
@@ -118,6 +124,8 @@ struct SettingsView: View {
 
     /// 引导 sheet 确认：Claude 落数据源 +（statusline 时）注入脚本；各来源都开启开关并立即采一次。
     private func confirmGuide(_ id: String, source: String) {
+        // A source switch must not let a result from the previous choice arrive under the new label.
+        RateLimitCoordinator.clear(id)
         if id == "claude-code" {
             quotaSettings.setDataSource(for: "claude-code", source)
             if source == "statusline" { _ = StatuslineConfigurator.configure() }
@@ -205,6 +213,15 @@ struct SettingsView: View {
         nav.pendingFocusQuota = false
     }
 
+    private func focusRecording(_ proxy: ScrollViewProxy) {
+        guard let provider = nav.pendingRecordingProvider else { return }
+        dataSourceExpanded = true
+        DispatchQueue.main.async {
+            withAnimation { proxy.scrollTo("recording-\(provider)", anchor: .center) }
+        }
+        nav.pendingRecordingProvider = nil
+    }
+
     // MARK: - 折叠段通用
 
     private var visibleProviderCount: Int {
@@ -268,6 +285,15 @@ struct SettingsView: View {
             .frame(height: 22)
             .padding(.leading, 2)
 
+            if let error = launchAtLogin.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.orange)
+            }
+            Button("首次使用与读取诊断…") {
+                if let model = SettingsWindowController.shared.viewModel {
+                    ReadStatusWindowController.shared.show(model: model)
+                }
+            }.controlSize(.small)
+
             // 外观主题：深色 / 浅色 / 跟随系统（segmented，实时生效）
             HStack(spacing: 10) {
                 Text("外观主题")
@@ -329,6 +355,7 @@ struct SettingsView: View {
                         // 一键开启仍是同时写两行（共用标记块），只是展示分开。
                         if p.id == "qoder-cli" || p.id == "qwen-work" {
                             QoderUsageBanner(status: qoderStatus, product: p.id)
+                                .id("recording-\(p.id)")
                         }
                         if p.id == "cursor" {
                             Text("Cursor 真实用量只在服务端，需联网获取：勾选后每次刷新会读取本机 Cursor 登录凭证并请求 cursor.com。不想联网就取消勾选。")

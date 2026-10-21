@@ -134,7 +134,7 @@ final class CodexLineageTests: XCTestCase {
         try normal.write(to: normalURL, atomically: true, encoding: .utf8)
 
         let p = CodexProvider()
-        let subEvents = p.parseRawEvents(url: subURL)
+        let subEvents = try p.parseRawEvents(url: subURL)
         XCTAssertEqual(subEvents.count, 3)
         XCTAssertEqual(subEvents[0].last?.total, 0, "继承快照的 last 必须解析成全 0（而不是 nil）")
         let (subDaily, subCached, subMax) = CodexProvider.computeDaily(events: subEvents, baseline: .zero)
@@ -142,7 +142,7 @@ final class CodexLineageTests: XCTestCase {
         XCTAssertEqual(subCached.values.reduce(0, +), 20_000 + 30_000)
         XCTAssertEqual(subMax.total, 103_061_000 + 325_401)
 
-        let nEvents = p.parseRawEvents(url: normalURL)
+        let nEvents = try p.parseRawEvents(url: normalURL)
         let (nDaily, _, nMax) = CodexProvider.computeDaily(events: nEvents, baseline: .zero)
         XCTAssertEqual(nDaily["2026-09-12"], 68_126 + 68_212, "重启后的一天必须补回")
         XCTAssertEqual(nDaily.values.reduce(0, +), 61_500 + 145_791 + 68_126 + 68_212)

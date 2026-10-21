@@ -10,8 +10,7 @@ public actor OpenCodeDetailScanner {
     public init() {}
 
     private struct CacheSnapshot {
-        let mtime: Date
-        let size: Int
+        let snapshot: UsageSQLite.Snapshot
         let messages: [OpenCodeDB.MessageRow]
         let sessions: [String: OpenCodeDB.SessionInfo]
     }
@@ -19,17 +18,18 @@ public actor OpenCodeDetailScanner {
     private var cache: CacheSnapshot?
 
     public func detail(window: TimeWindow, weekStartMonday: Bool = true,
-                       now: Date = Date()) async -> ProviderDetail {
-        let (messages, sessions) = loadAll()
+                       now: Date = Date()) async throws -> ProviderDetail {
+        let (messages, sessions) = try loadAll()
         return Self.compose(messages: messages, sessions: sessions,
                             window: window, weekStartMonday: weekStartMonday, now: now)
     }
 
     /// 全量明细 → 写进持久账本（v0.3.33）。
     /// ⚠️ subagent 子会话仍收敛到根会话（与 `compose` 同口径），否则详情页会话数对不上。
-    public func allDetails() async -> [FileDetailRecord] {
-        let (messages, sessions) = loadAll()
-        return messages.map { m in
+    public func allDetails() async throws -> [FileDetailRecord] {
+        let (messages, sessions) = try loadAll()
+        return try messages.map { m in
+            try ScanContext.checkCancellation()
             let root = OpenCodeDB.rootSessionId(of: m.sessionId, in: sessions)
             var timing = GenerationTiming()
             timing.add(output: m.tokens.output, millis: m.genMillis)   // output 已含思考，与计入口径一致
@@ -106,16 +106,19 @@ public actor OpenCodeDetailScanner {
         )
     }
 
-    private func loadAll() -> (messages: [OpenCodeDB.MessageRow], sessions: [String: OpenCodeDB.SessionInfo]) {
+    private func loadAll() throws -> (messages: [OpenCodeDB.MessageRow], sessions: [String: OpenCodeDB.SessionInfo]) {
+        try ScanContext.checkCancellation()
         let path = OpenCodeDB.dbPath
-        guard let meta = OpenCodeDB.metadata(dbPath: path) else { return ([], [:]) }
+        guard try UsageSQLite.sourceExists(path: path) else { return ([], [:]) }
+        let meta = try UsageSQLite.Snapshot.capture(path: path)
 
-        if let c = cache, c.mtime == meta.mtime, c.size == meta.size {
+        if let c = cache, c.snapshot == meta {
             return (c.messages, c.sessions)
         }
 
-        let (messages, sessions) = OpenCodeDB.load(dbPath: path)
-        cache = CacheSnapshot(mtime: meta.mtime, size: meta.size, messages: messages, sessions: sessions)
+        let (messages, sessions) = try OpenCodeDB.load(dbPath: path)
+        try meta.verifyUnchanged(path: path)
+        cache = CacheSnapshot(snapshot: meta, messages: messages, sessions: sessions)
         return (messages, sessions)
     }
 

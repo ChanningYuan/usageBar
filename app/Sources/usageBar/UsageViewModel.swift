@@ -15,6 +15,108 @@ final class UsageViewModel: ObservableObject {
     @Published var isFirstScan: Bool = false
     /// 扫描进度（done/total 数据源）。仅刷新进行中非 nil。
     @Published var scanProgress: (done: Int, total: Int)?
+    @Published private(set) var readStates: [String: ProviderReadState] = [:]
+    @Published private(set) var persistenceFailure: ScanFailure?
+    @Published private(set) var mergedRefreshes = 0
+    @Published private(set) var guideDismissed = UsageRuntime.defaults.bool(forKey: FirstRunMilestones.guideDismissedKey)
+    @Published private(set) var firstResultShown = UsageRuntime.defaults.bool(forKey: FirstRunMilestones.firstResultKey)
+    private var providerTasks: [String: Task<ReadResult, Never>] = [:]
+    private var scanContexts: [String: ScanContext] = [:]
+    private var loadedHistory = false
+    private var historyLoadTask: Task<LedgerPersistenceResult, Never>?
+    private var readTickets = ProviderReadTickets()
+    private lazy var readLifecycle = ReadLifecycleLog(providerIDs: Set(ProviderRegistry.all.map(\.id)))
+    private var readRounds: [String: Int] = [:]
+    private var detectionRecorded: Set<String> = []
+    private var confirmedQuotaProviders: Set<String> = []
+    private lazy var firstResultPresentation = FirstResultPresentation(providerIDs: Set(ProviderRegistry.all.map(\.id)))
+    @Published private(set) var presentationRevision = 0
+    @Published private(set) var doubaoHistoricalCredits: Double?
+    @Published private(set) var qoderHistoricalCredits: CreditUsage?
+    private var recordedTokenProviders: Set<String> = []
+
+    private struct ReadResult: Sendable {
+        let id: String
+        let recordCount: Int
+        let progress: ScanProgress
+        let failure: ScanFailure?
+        var confirmedRemoteResult = false
+        var accountRevision: QuotaReadGenerations.Token?
+    }
+
+    var orderedReadStates: [ProviderReadState] {
+        ProviderRegistry.all.compactMap { readStates[$0.id] }
+    }
+
+    var shouldShowWelcome: Bool { !guideDismissed && !firstResultShown }
+
+    func dismissGuide() {
+        guideDismissed = true
+        UsageRuntime.defaults.set(true, forKey: FirstRunMilestones.guideDismissedKey)
+    }
+
+    /// Called only after the coordinator has accepted the current authorization generation
+    /// and published this snapshot to the store observed by the UI. Restored snapshots do not call it.
+    func quotaReadDidComplete(_ snapshot: RateLimitSnapshot, round: Int? = nil) {
+        guard QuotaReadEvidence.isTrusted(snapshot),
+              ProviderRegistry.all.contains(where: { $0.id == snapshot.providerId }) else { return }
+        confirmedQuotaProviders.insert(snapshot.providerId)
+        var state = readStates[snapshot.providerId]
+            ?? ProviderReadState(id: snapshot.providerId, outcome: .ready)
+        state.hasQuotaResult = true
+        if [.noRecords, .notFound, .needsAuthorization].contains(state.outcome) {
+            state.outcome = .ready
+        }
+        readStates[snapshot.providerId] = state
+        offerFirstResult(round: round, provider: snapshot.providerId, kind: .quota)
+    }
+
+    func quotaReadDisabled(_ providerIDs: [String]) {
+        for id in providerIDs {
+            readTickets.discardRetry(id)
+            firstResultPresentation.invalidate(provider: id, kind: .quota)
+            confirmedQuotaProviders.remove(id)
+            guard var state = readStates[id] else { continue }
+            state.hasQuotaResult = false
+            if state.outcome == .ready && !state.hasHistory {
+                state.outcome = ProviderReadCompletion.outcome(providerID: id, hasTrustedRecords: false,
+                    failure: nil, isPresent: ProviderPresence.isPresent(id), recordingEnabled: nil)
+            }
+            readStates[id] = state
+        }
+        presentationRevision += 1
+    }
+
+    func stopReading(_ id: String) {
+        guard readStates[id]?.isRunning == true else { return }
+        readLifecycle.record(.stopRequested, round: readRounds[id], provider: id)
+        readTickets.markStopping(id)
+        readStates[id]?.outcome = .stopping
+        scanContexts[id]?.cancel()
+        providerTasks[id]?.cancel()
+    }
+
+    func diagnosticReport() -> String {
+        readLifecycle.record(.diagnosticPreviewed)
+        #if DEBUG
+        let optimized = false
+        #else
+        let optimized = true
+        #endif
+        #if arch(arm64)
+        let architecture = "Apple silicon"
+        #else
+        let architecture = "Intel"
+        #endif
+        return ScanDiagnosticReport.render(
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development",
+            systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            architecture: architecture, optimizedBuild: optimized, states: orderedReadStates,
+            mergedRefreshes: mergedRefreshes, persistenceFailure: persistenceFailure)
+            + "\n\n" + readLifecycle.render()
+    }
+
+    func diagnosticWasCopied() { readLifecycle.record(.diagnosticCopied) }
 
     // MARK: - drill-in 详情（懒加载，独立于主刷新快路径）
 
@@ -45,21 +147,33 @@ final class UsageViewModel: ObservableObject {
         // 写进账本后这里重算——不等下一次 10 分钟刷新
         doubaoLedgerObserver = NotificationCenter.default.addObserver(
             forName: .doubaoWorkLedgerDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in await self?.doubaoLedgerDidChange() }
+        ) { [weak self] notification in
+            guard let event = notification.object as? DoubaoLedgerNotification else { return }
+            Task { @MainActor [weak self] in await self?.doubaoLedgerDidChange(event) }
         }
     }
 
-    private func doubaoLedgerDidChange() async {
+    private func doubaoLedgerDidChange(_ event: DoubaoLedgerNotification) async {
+        guard RateLimitCoordinator.canCommitAccountRead("doubao-work", revision: event.revision) else { return }
         await recomputeFromCache()
+        let status = await DoubaoWorkStore.shared.status()
+        guard RateLimitCoordinator.canCommitAccountRead("doubao-work", revision: event.revision) else { return }
+        if let failure = event.failure {
+            readStates["doubao-work"]?.outcome = .failed
+            readStates["doubao-work"]?.failure = failure
+        } else if status.error == nil, status.lastSyncAt != nil {
+            offerFirstResult(provider: "doubao-work", kind: .usage)
+            if readStates["doubao-work"]?.isRunning != true {
+                readStates["doubao-work"]?.outcome = .ready
+                readStates["doubao-work"]?.failure = nil
+                readStates["doubao-work"]?.hasHistory = true
+            }
+        }
         if detailProviderId == "doubao-work" { await loadDetail(providerId: "doubao-work") }
     }
 
     /// 全量缓存：4 窗口 × 5 provider = 20 条
     private var allStats: [StatRecord] = []
-
-    /// generation 计数器，旧请求结果被丢弃
-    private var refreshGen: Int = 0
 
     private var justRefreshedTask: Task<Void, Never>?
 
@@ -97,67 +211,192 @@ final class UsageViewModel: ObservableObject {
     ///
     /// ⚠️ 代价:`file-cache.json` 升为承载历史真相的关键文件,损坏/删除会丢失已删源文件的历史
     /// (现存文件仍可重扫恢复)。后续建议加定期备份。
-    func refresh() async {
-        refreshGen += 1
-        let myGen = refreshGen
+    func refresh(providerID: String? = nil, forceAccountRead: Bool = false,
+                 trigger: ReadTrigger = .manual) async {
+        // A whole-app trigger merges while busy; an idle individual source may retry
+        // without waiting for an unrelated slow source. Ownership lasts through network work.
+        if providerID == nil, !readTickets.activeIDs.isEmpty { mergedRefreshes += 1; return }
+        let requested = ProviderRegistry.all.filter { providerID == nil || $0.id == providerID }
+        var runs: [(any UsageProvider, ProviderReadTickets.Ticket)] = []
+        for provider in requested {
+            guard let ticket = readTickets.begin(provider.id) else {
+                if providerID != nil {
+                    readTickets.retryAfterStop(provider.id, forceAccountRead: forceAccountRead, trigger: trigger)
+                }
+                mergedRefreshes += 1
+                continue
+            }
+            runs.append((provider, ticket))
+            readStates[provider.id] = ProviderReadState(id: provider.id, outcome: .detecting)
+            readStates[provider.id]?.hasQuotaResult = confirmedQuotaProviders.contains(provider.id)
+        }
+        guard !runs.isEmpty else { return }
+        let round = readLifecycle.begin(trigger: trigger)
+        defer {
+            readLifecycle.record(.finished, round: round)
+            for (provider, _) in runs where readRounds[provider.id] == round {
+                readRounds.removeValue(forKey: provider.id)
+                detectionRecorded.remove(provider.id)
+            }
+        }
+        for (provider, _) in runs {
+            readRounds[provider.id] = round
+            detectionRecorded.remove(provider.id)
+            if trigger == .retry {
+                readLifecycle.record(.retryRequested, round: round, provider: provider.id)
+            }
+        }
+        isRefreshing = true
         // 调试日志只在 DEBUG 构建保留;release .app(swift build -c release)编译掉,避免污染系统日志
         let log: (String) -> Void = { msg in
             #if DEBUG
-            fputs("[\(Date())] [refresh gen=\(myGen)] \(msg)\n", stderr)
+            fputs("[\(Date())] [refresh] \(msg)\n", stderr)
             #endif
         }
         log("called")
-        isRefreshing = true
+        let providerIds = ProviderRegistry.all.map { $0.id }
 
-        let providers = ProviderRegistry.all
-        let providerIds = providers.map { $0.id }
+        if !loadedHistory {
+            if historyLoadTask == nil {
+                historyLoadTask = Task { await FileMtimeCache.shared.loadFromDisk() }
+            }
+            let result = await historyLoadTask!.value
+            persistenceFailure = result.failure
+            loadedHistory = true
+            await commitAggregation(providerIds: providerIds, log: log)
+        }
 
         // 首扫判定：缓存为空 = 首次全量索引（0709 R2）。驱动「首次索引历史数据…」提示与渐进期 0 值行过滤。
         isFirstScan = await FileMtimeCache.shared.count() == 0
-        scanProgress = (0, providers.count)
+        updateReadActivity()
 
         // 1) 并发扫盘:解析新增/变更文件 → 存入 FileMtimeCache(副作用)。
         //    渐进提交（0709 R1）：每个 provider 完成即聚合上屏，不等最慢的那个——
         //    否则 12 个源 1 秒扫完、最大的源扫 15 秒,用户就看 15 秒的 0。
-        await withTaskGroup(of: String.self) { group in
-            for p in providers {
-                group.addTask {
-                    #if DEBUG
-                    let t0 = Date()
-                    let name = p.displayName
-                    let recs = (try? await p.fetchDailyRecords()) ?? []
-                    let dt = Date().timeIntervalSince(t0)
-                    fputs("[\(Date())] [refresh gen=\(myGen)]   '\(name)' done in \(String(format: "%.2fs", dt)), records=\(recs.count)\n", stderr)
-                    #else
-                    _ = try? await p.fetchDailyRecords()
-                    #endif
-                    return p.id
+        let history = await FileMtimeCache.shared.allEntries()
+        for (provider, _) in runs {
+            let stopping = readStates[provider.id]?.outcome == .stopping
+            let hasHistory = ProviderReadCompletion.hasLocalHistory(providerID: provider.id, entries: history)
+            readStates[provider.id] = ProviderReadState(id: provider.id, outcome: stopping ? .stopping : .reading, hasHistory: hasHistory)
+            readStates[provider.id]?.hasQuotaResult = confirmedQuotaProviders.contains(provider.id)
+        }
+        await withTaskGroup(of: (ReadResult, ProviderReadTickets.Ticket).self) { group in
+            for (p, ticket) in runs {
+                let shouldRefreshCursor = p.id == "cursor" && UsageRuntime.allowsNetwork
+                    && RateLimitSettings.shared.isEnabled("cursor")
+                let shouldRefreshDoubao = p.id == "doubao-work" && UsageRuntime.allowsNetwork
+                    && RateLimitSettings.shared.isEnabled("doubao-work")
+                    && (forceAccountRead || RateLimitCoordinator.allowsKeychainAccess)
+                let accountRevision = RateLimitCoordinator.accountRevision(for: p.id)
+                let context = ScanContext(providerID: p.id) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.readTickets.isCurrent(p.id, ticket: ticket), self.readStates[p.id]?.isRunning == true else { return }
+                        let committedBefore = self.readStates[p.id]?.progress?.committedUnits ?? 0
+                        if progress.stage != .discovering, self.detectionRecorded.insert(p.id).inserted {
+                            self.readLifecycle.record(.detected, round: round, provider: p.id)
+                        }
+                        self.readStates[p.id]?.progress = progress
+                        if progress.committedUnits > committedBefore {
+                            await self.publishLocalResult(id: p.id, ticket: ticket)
+                        }
+                    }
                 }
+                scanContexts[p.id] = context
+                if readStates[p.id]?.outcome == .stopping { context.cancel() }
+                let task = Task.detached(priority: .utility) { [weak self] in
+                    await ScanContext.$current.withValue(context) {
+                        do {
+                            try ScanContext.checkCancellation()
+                            var records = try await p.fetchDailyRecords()
+                            try ScanContext.checkCancellation()
+                            var confirmedRemoteResult = false
+                            if p.id == "doubao-work" {
+                                let savedStatus = await DoubaoWorkStore.shared.status()
+                                confirmedRemoteResult = savedStatus.error == nil && savedStatus.lastSyncAt != nil
+                            }
+                            if shouldRefreshCursor, let cursor = p as? CursorProvider {
+                                guard await RateLimitCoordinator.canCommitAccountRead(p.id, revision: accountRevision) else {
+                                    throw ScanFailure.cancelled
+                                }
+                                await self?.publishLocalResult(id: p.id, ticket: ticket, completedLocalRead: true,
+                                    accountRevision: accountRevision)
+                                context.setStage(.networking)
+                                let changed = try await cursor.refreshFromNetwork()
+                                try ScanContext.checkCancellation()
+                                guard await RateLimitCoordinator.canCommitAccountRead(p.id, revision: accountRevision) else {
+                                    throw ScanFailure.cancelled
+                                }
+                                confirmedRemoteResult = true
+                                if changed { records = try await cursor.fetchDailyRecords() }
+                            }
+                            if shouldRefreshDoubao {
+                                await self?.publishLocalResult(id: p.id, ticket: ticket, completedLocalRead: true,
+                                    accountRevision: accountRevision)
+                                context.setStage(.networking)
+                                let status = try await RateLimitCoordinator.refreshDoubaoForRead(force: forceAccountRead,
+                                    revision: accountRevision, round: round)
+                                try ScanContext.checkCancellation()
+                                if let error = status.error {
+                                    switch error {
+                                    case .notInstalled: throw ScanFailure.sourceMissing
+                                    case .authDenied: throw ScanFailure.permissionDenied
+                                    case .loggedOut: throw ScanFailure.notLoggedIn
+                                    case .network: throw ScanFailure.networkUnavailable
+                                    }
+                                }
+                                guard status.lastSyncAt != nil else { throw ScanFailure.unsupportedFormat }
+                                records = try await p.fetchDailyRecords()
+                                confirmedRemoteResult = true
+                            }
+                            try ScanContext.checkCancellation()
+                            context.setStage(.finished)
+                            return ReadResult(id: p.id, recordCount: records.count, progress: context.snapshot(), failure: nil,
+                                              confirmedRemoteResult: confirmedRemoteResult,
+                                              accountRevision: shouldRefreshCursor || shouldRefreshDoubao ? accountRevision : nil)
+                        } catch {
+                            let failure = ScanFailure.classify(error)
+                            context.recordFailure(failure)
+                            context.setStage(failure == .cancelled ? .stopped : .finished)
+                            return ReadResult(id: p.id, recordCount: 0, progress: context.snapshot(), failure: failure)
+                        }
+                    }
+                }
+                providerTasks[p.id] = task
+                group.addTask { (await task.value, ticket) }
             }
-            var done = 0
-            for await pid in group {
-                done += 1
-                // 旧代不再 commit（但仍要把 group 消费完，别悬挂任务）
-                guard myGen == refreshGen else { continue }
-                scanProgress = (done, providers.count)
+            for await (result, ticket) in group {
+                guard readTickets.isCurrent(result.id, ticket: ticket) else { continue }
                 await commitAggregation(providerIds: providerIds, log: log)
-                log("progressive commit after '\(pid)' (\(done)/\(providers.count))")
+                await completeRead(result, round: round)
                 // 周期性缓存落盘（0709 §9）：只有正常退出才存的话，首扫 20 分钟中途强退 = 全部白扫。
                 // 节流 + 后台 fire-and-forget，不拖慢渐进上屏。
-                Task.detached(priority: .utility) { await FileMtimeCache.shared.saveToDiskThrottled() }
+                let saved = await FileMtimeCache.shared.saveToDiskThrottled()
+                if let failure = saved.failure { persistenceFailure = failure }
+                providerTasks[result.id] = nil
+                scanContexts[result.id] = nil
+                readTickets.finish(result.id, ticket: ticket)
+                if let retry = readTickets.takeRetryAfterFinish(result.id) {
+                    let revision = RateLimitCoordinator.accountRevision(for: result.id)
+                    Task {
+                        if retry.trigger == .account,
+                           !RateLimitCoordinator.canCommitAccountRead(result.id, revision: revision) { return }
+                        await self.refresh(providerID: result.id, forceAccountRead: retry.forceAccountRead,
+                                           trigger: retry.trigger)
+                    }
+                }
+                updateReadActivity()
             }
         }
 
-        // 只有最新 generation 才走收尾（渐进 commit 已在循环内做过 gen 守卫）
-        guard myGen == refreshGen else {
-            log("discarded (stale)")
-            return
-        }
+        guard readTickets.activeIDs.isEmpty else { return }
         scanProgress = nil
         isFirstScan = false
 
         // 2) 收尾聚合(保证终态完整)。Cursor 此刻读的是已有 mirror(可能是旧值)。
         await commitAggregation(providerIds: providerIds, log: log)
+        let saved = await FileMtimeCache.shared.saveToDisk()
+        let loaded = await FileMtimeCache.shared.loadResult
+        persistenceFailure = saved.failure ?? loaded.failure
         // 首次运行智能默认：只保留「用过」的 provider（有用量 ∪ 有本地数据），其余自动隐藏（仅一次）。
         // Qoder CLI / 千问办公特例：没开各自 EXPOSE_TOKEN_USAGE gate 时日志零 token，仍按会话文件算
         // 「用过」，否则会被自动隐藏 → 连「去开启」横幅都看不到（见 docs/0625-Qoder全家桶token计量/qoder-family-token-gate.md）。
@@ -168,34 +407,134 @@ final class UsageViewModel: ObservableObject {
         // 豆包工作只有积分、token 恒 0：装了就保留（开关关着时靠这一行挂「去开启」）
         doubaoWorkInstalled = DoubaoWorkEnv.isInstalled()
         if doubaoWorkInstalled || !doubaoCreditDates.isEmpty { keep.insert("doubao-work") }
+        for state in orderedReadStates where state.needsAttention || ProviderPresence.isPresent(state.id) {
+            keep.insert(state.id)
+        }
         ProviderVisibilitySettings.shared.autoConfigureFirstRunIfNeeded(providerIdsToKeep: keep)
         // 每次刷新顺带扫一遍 Qoder 的 env 开关状态，驱动弹层/设置页横幅。
         QoderUsageStatus.shared.refresh()
         // 远程价目表每日条件拉取（内部 24h 节流 + ETag 304，非到期零开销；详见 RemotePricing）
-        Task.detached(priority: .utility) { await RemotePricing.shared.refreshIfNeeded() }
+        if UsageRuntime.allowsNetwork {
+            Task.detached(priority: .utility) { await RemotePricing.shared.refreshIfNeeded() }
+        }
         self.lastRefreshAt = Date()
-        self.isRefreshing = false
         log("local done, total \(allStats.count) records")
 
         // 额度采集：跟随本次刷新（自动 10 分钟 / ⌘R 都会走到这），与 token 聚合并发、互不阻塞。
-        Task { await RateLimitCoordinator.refreshEnabled() }
+        if providerID == nil {
+            Task { await RateLimitCoordinator.refreshEnabled(includingDoubao: false) }
+        }
         triggerJustRefreshedFlash()
 
-        // 3) 第二阶段:Cursor 联网拉取(慢,~1.5s),不阻塞上面的 UI commit。
-        //    拉到新数据 → 让 Cursor 重新进 FileMtimeCache(mirror mtime 变了触发 cache miss)→ 二次聚合刷新那一行。
-        //    见 docs/0510-Cursor接入/cursor-refresh-latency.md 方案 B(渐进式刷新)。
-        await refreshCursorInBackground(myGen: myGen, providerIds: providerIds, log: log)
+    }
+
+    private func updateReadActivity() {
+        isRefreshing = !readTickets.activeIDs.isEmpty
+        scanProgress = isRefreshing
+            ? (readStates.count - readTickets.activeIDs.count, readStates.count) : nil
+    }
+
+    private func publishLocalResult(id: String, ticket: ProviderReadTickets.Ticket, completedLocalRead: Bool = false,
+                                    accountRevision: QuotaReadGenerations.Token? = nil) async {
+        guard readTickets.isCurrent(id, ticket: ticket) else { return }
+        await recomputeFromCache()
+        let entries = await FileMtimeCache.shared.allEntries()
+        guard readTickets.isCurrent(id, ticket: ticket) else { return }
+        if let accountRevision, !RateLimitCoordinator.canCommitAccountRead(id, revision: accountRevision) { return }
+        let hasHistory = ProviderReadCompletion.hasLocalHistory(providerID: id, entries: entries)
+        readStates[id]?.hasHistory = hasHistory
+        if hasHistory && completedLocalRead { offerFirstResult(round: readRounds[id], provider: id, kind: .usage) }
+    }
+
+    private func offerFirstResult(round: Int? = nil, provider: String, kind: FirstResultKind) {
+        guard !firstResultShown else { return }
+        let trigger = round.flatMap { readLifecycle.trigger(for: $0) } ?? .account
+        firstResultPresentation.offer(provider: provider, kind: kind, round: round, trigger: trigger)
+        presentationRevision += 1
+    }
+
+    func presentationEvidence(for provider: String, kind: FirstResultKind) -> FirstResultEvidence? {
+        guard !firstResultShown else { return nil }
+        return firstResultPresentation.evidence(provider: provider, kind: kind)
+    }
+
+    /// Only called by a value view after an actual visible AppKit drawing pass.
+    /// Visibility and the candidate generation are checked again after the asynchronous hop.
+    func confirmFirstResultDisplayed(_ evidence: FirstResultEvidence, visibility: ResultVisibility) {
+        guard !firstResultShown else { return }
+        if evidence.kind == .quota {
+            guard RateLimitSettings.shared.isEnabled(forProvider: evidence.provider),
+                  let snapshot = RateLimitStore.shared.snapshot(for: evidence.provider),
+                  QuotaReadEvidence.isTrusted(snapshot) else { return }
+        }
+        guard let accepted = firstResultPresentation.confirm(evidence, visibility: visibility) else { return }
+        readLifecycle.recordFirstResult(round: accepted.round, provider: accepted.provider,
+                                        originalTrigger: accepted.trigger)
+        firstResultShown = true
+        UsageRuntime.defaults.set(true, forKey: FirstRunMilestones.firstResultKey)
+        presentationRevision += 1
+    }
+
+    func historicalTokenSummary(for provider: String) -> StatRecord? {
+        guard provider != "doubao-work", recordedTokenProviders.contains(provider),
+              readStates[provider]?.hasHistory == true else { return nil }
+        return allStats.first { $0.provider == provider && $0.time == TimeWindow.all.id }
+    }
+
+    private func completeRead(_ result: ReadResult, round: Int) async {
+        guard var state = readStates[result.id] else { return }
+        state.progress = result.progress
+        state.finishedAt = Date()
+        let entries = await FileMtimeCache.shared.allEntries()
+        if result.id == "qoder-cli" {
+            let qoderEntries = entries.filter {
+                $0.qoderCredits != nil || $0.details.contains { $0.provider == "qoder-cli" }
+            }
+            qoderHistoricalCredits = QoderCreditsAggregator.aggregate(entries: qoderEntries, window: .all).credits
+        }
+        let accountInvalidated = result.accountRevision.map {
+            !RateLimitCoordinator.canCommitAccountRead(result.id, revision: $0)
+        } ?? false
+        let failure = accountInvalidated ? ScanFailure.cancelled : result.failure
+        state.failure = failure
+        let trusted = (!accountInvalidated && result.confirmedRemoteResult) || result.recordCount > 0
+            || ProviderReadCompletion.hasLocalHistory(providerID: result.id, entries: entries)
+        state.hasHistory = trusted || state.hasHistory
+        state.hasQuotaResult = confirmedQuotaProviders.contains(result.id)
+        let present = ProviderPresence.isPresent(result.id)
+        let recordingEnabled: Bool? = present && failure == nil
+            ? ProviderReadCompletion.recordingEnabled(for: result.id,
+                qoder: { QoderUsageEnvGate.isQoderEnabled() },
+                qwenWork: { QoderUsageEnvGate.isQwenWorkEnabled() })
+            : nil
+        state.outcome = ProviderReadCompletion.outcome(providerID: result.id,
+            hasTrustedRecords: trusted || state.hasQuotaResult,
+            failure: failure, isPresent: present,
+            recordingEnabled: recordingEnabled)
+        readStates[result.id] = state
+        if detectionRecorded.insert(result.id).inserted {
+            readLifecycle.record(.detected, round: round, provider: result.id, failure: result.failure)
+        }
+        readLifecycle.record(.providerFinished, round: round, provider: result.id,
+                             outcome: state.outcome, failure: state.failure)
+        if FirstRunMilestones.isSuccessfulRead(completed: true, hasTrustedRecords: trusted, failure: failure) {
+            offerFirstResult(round: round, provider: result.id, kind: .usage)
+        }
     }
 
     /// 从 FileMtimeCache 全量聚合并 commit 到 UI(持久账本语义)。
     private func commitAggregation(providerIds: [String], log: (String) -> Void) async {
         let entries = await FileMtimeCache.shared.allEntries()
         let allDaily = entries.flatMap(\.records)
+        recordedTokenProviders = Set(allDaily.map(\.provider))
         qoderCreditDates = Set(entries.compactMap(\.qoderCredits).flatMap(\.observations)
             .map { DailyAggregator.dateString(for: $0.timestamp) })
-        doubaoCreditDates = Set(entries
+        let doubaoDetails = entries
             .filter { $0.filePath.hasPrefix(DoubaoWorkProvider.ledgerPrefix) }
             .flatMap(\.details)
+        let doubaoAmounts = doubaoDetails.compactMap(\.nativeCost)
+        doubaoHistoricalCredits = doubaoAmounts.isEmpty ? nil : doubaoAmounts.reduce(0, +)
+        doubaoCreditDates = Set(doubaoDetails
             .filter { ($0.nativeCost ?? 0) > 0 }
             .map(\.date))
         let computed = DailyAggregator.aggregate(
@@ -217,19 +556,6 @@ final class UsageViewModel: ObservableObject {
     /// 仅从内存缓存重新聚合（不扫盘）。用于 tab 配置变化（周起始/自定义区间）后即时刷新，秒回。
     func recomputeFromCache() async {
         await commitAggregation(providerIds: ProviderRegistry.all.map { $0.id }, log: { _ in })
-    }
-
-    /// 方案 B 第二阶段:Cursor 后台联网拉取,完成后二次聚合(仅当本次刷新仍是最新 generation)。
-    private func refreshCursorInBackground(myGen: Int, providerIds: [String], log: @escaping (String) -> Void) async {
-        guard let cursor = ProviderRegistry.all.first(where: { $0.id == "cursor" }) as? CursorProvider else { return }
-        let changed = await cursor.refreshFromNetwork()
-        guard myGen == refreshGen else { log("cursor bg discarded (stale)"); return }
-        guard changed else { log("cursor bg: no new data"); return }
-        // mirror 已更新 → 让 Cursor 重新解析进缓存 → 二次聚合
-        _ = try? await cursor.fetchDailyRecords()
-        guard myGen == refreshGen else { return }
-        await commitAggregation(providerIds: providerIds, log: log)
-        log("cursor bg: updated")
     }
 
     /// 切窗口：纯走缓存，0ms
@@ -296,16 +622,8 @@ final class UsageViewModel: ObservableObject {
         // 源被工具清理、被权限挡住（issue #8 的 Operation not permitted）、SQLite 被锁，
         // 都不影响展开——这正是本版要根治的「列表有量 / 详情空」。
         //
-        // 只有账本里**这个 provider 一条明细都没有**时才回落到实时扫源：
-        //   - 刚升级、首扫还没跑完；
-        //   - 该 provider 本轮扫盘失败（源目录不存在等）。
-        // 回落是降级路径，不是常态；两条路的聚合口径逐字一致（见 LedgerDetailAggregator）。
-        //
-        // ⚠️ 千问办公例外一步：它的**积分**来自联网账单，不在账本里（账单行金额会原地增长，
-        // 存进账本就是陈旧值）。所以进详情页时照旧刷新账单，token 明细才走账本。
-        if providerId == "qwen-work", RateLimitSettings.shared.isEnabled("qwen-work") {
-            _ = await QwenWorkBillingStore.shared.refresh()
-        }
+        // Never start source scanning from a detail view. Account refresh belongs to the
+        // deduplicated coordinator; this view consumes only confirmed local snapshots.
 
         var d: ProviderDetail
         if providerId == "qoder-cli" {
@@ -318,45 +636,23 @@ final class UsageViewModel: ObservableObject {
                 details: await FileMtimeCache.shared.details(forProvider: providerId),
                 window: win, weekStartMonday: weekStartMonday,
                 costUnavailable: spec.costUnit == .unavailable)
-            // 千问办公的积分不在账本里 → 用实时链路的金额覆盖账本算出来的（后者恒 0）。
-            if providerId == "qwen-work" {
-                let live = await QwenWorkDetailScanner.shared.detail(
-                    window: win, weekStartMonday: weekStartMonday)
-                d = ProviderDetail(providerId: d.providerId, windowId: d.windowId,
-                                   tokens: d.tokens, cost: live.cost,
-                                   costAvailable: live.costAvailable,
-                                   sources: d.sources, models: d.models, sessions: live.sessions)
-            }
         } else {
-            switch spec.scanner {
-            case .claudeTranscript(let src):
-                d = await ClaudeDetailScanner.shared.detail(
-                    providerId: providerId, root: src.root,
-                    includeHidden: src.includeHidden,
-                    requirePath: src.requirePath, excludePath: src.excludePath,
+            // No second scan from a detail view: it could race cancellation and show a
+            // different truth from the main list. The source status explains missing history.
+            d = .empty(providerId: providerId, windowId: win.id)
+        }
+        if providerId == "qwen-work" {
+            do {
+                d = try await QwenWorkDetailScanner.shared.decorateWithCachedCredits(
+                    d, ledgerDetails: await FileMtimeCache.shared.details(forProvider: providerId),
                     window: win, weekStartMonday: weekStartMonday)
-            case .codexRollout(let root, let requirePath):
-                d = await CodexDetailScanner.shared.detail(
-                    providerId: providerId, root: root, requirePath: requirePath,
-                    window: win, weekStartMonday: weekStartMonday)
-            case .openCode:
-                d = await OpenCodeDetailScanner.shared.detail(
-                    window: win, weekStartMonday: weekStartMonday)
-            case .cursor:
-                d = await CursorDetailScanner.shared.detail(
-                    window: win, weekStartMonday: weekStartMonday)
-            case .workBuddy:
-                d = await WorkBuddyDetailScanner.shared.detail(
-                    window: win, weekStartMonday: weekStartMonday)
-            case .qoderIde:
-                d = await QoderIdeDetailScanner.shared.detail(
-                    window: win, weekStartMonday: weekStartMonday)
-            case .qwenWork:
-                d = await QwenWorkDetailScanner.shared.detail(
-                    window: win, weekStartMonday: weekStartMonday)
-            case .doubaoWork:
-                // 豆包工作没有本地日志可扫：账本（及其背后的镜像）就是全部
-                d = .empty(providerId: providerId, windowId: win.id)
+            } catch {
+                let failure = ScanFailure.classify(error)
+                readStates[providerId]?.failure = failure
+                if readStates[providerId]?.isRunning != true { readStates[providerId]?.outcome = .failed }
+                d = ProviderDetail(providerId: d.providerId, windowId: d.windowId,
+                    tokens: d.tokens, cost: d.cost, costAvailable: false,
+                    sources: d.sources, models: d.models, sessions: d.sessions, credits: d.credits)
             }
         }
         // 豆包工作：会话副标题（日期 · 模型）+ 积分同步状态（Hero「截至 HH:mm」/「积分未开启」据此）

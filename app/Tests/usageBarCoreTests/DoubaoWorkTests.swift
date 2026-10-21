@@ -154,19 +154,19 @@ final class DoubaoWorkTests: XCTestCase {
                                oldest: Date(timeIntervalSince1970: oldest))
     }
 
-    func testFullSyncPagesToTheEnd() async {
+    func testFullSyncPagesToTheEnd() async throws {
         let now = Date(timeIntervalSince1970: 1_790_300_000)
         let pages = [
             "": page([item("1", at: 1_790_290_000, credits: 1)], more: true, next: "c1", oldest: 1_790_290_000),
             "c1": page([item("2", at: 1_789_000_000, credits: 2)], more: true, next: "c2", oldest: 1_789_000_000),
             "c2": page([item("3", at: 1_788_000_000, credits: 3)], more: false, next: nil, oldest: 1_788_000_000),
         ]
-        let result = await DoubaoWorkStore.collectTimeline(fullSync: true, now: now) { pages[$0] }
+        let result = try await DoubaoWorkStore.collectTimeline(fullSync: true, now: now) { pages[$0] }
         XCTAssertTrue(result.complete)
         XCTAssertEqual(result.items.count, 3, "首次同步拿满服务端的 30 天")
     }
 
-    func testIncrementalSyncStopsOnceOlderThanHorizon() async {
+    func testIncrementalSyncStopsOnceOlderThanHorizon() async throws {
         let now = Date(timeIntervalSince1970: 1_790_300_000)
         let pages = [
             "": page([item("1", at: 1_790_290_000, credits: 1)], more: true, next: "c1", oldest: 1_790_290_000),
@@ -174,27 +174,88 @@ final class DoubaoWorkTests: XCTestCase {
             "c1": page([item("2", at: 1_790_000_000, credits: 2)], more: true, next: "c2", oldest: 1_790_000_000),
             "c2": page([item("3", at: 1_789_000_000, credits: 3)], more: false, next: nil, oldest: 1_789_000_000),
         ]
-        let result = await DoubaoWorkStore.collectTimeline(fullSync: false, now: now) { pages[$0] }
+        let result = try await DoubaoWorkStore.collectTimeline(fullSync: false, now: now) { pages[$0] }
         XCTAssertTrue(result.complete)
         XCTAssertEqual(result.items.map(\.itemId), ["D1#{10001}#{Q:1}", "D1#{10001}#{Q:2}"])
     }
 
-    func testFailedPageKeepsWhatWasFetchedButIsIncomplete() async {
+    func testFailedPageKeepsWhatWasFetchedButIsIncomplete() async throws {
         let now = Date(timeIntervalSince1970: 1_790_300_000)
         let first = page([item("1", at: 1_790_290_000, credits: 1)], more: true, next: "c1", oldest: 1_790_290_000)
-        let result = await DoubaoWorkStore.collectTimeline(fullSync: true, now: now) { $0.isEmpty ? first : nil }
+        let result = try await DoubaoWorkStore.collectTimeline(fullSync: true, now: now) { $0.isEmpty ? first : nil }
         XCTAssertFalse(result.complete)
         XCTAssertEqual(result.items.count, 1)
     }
 
-    func testPagingIsCapped() async {
+    func testPagingIsCapped() async throws {
         let now = Date(timeIntervalSince1970: 1_790_300_000)
         let endless = page([item("x", at: 1_790_290_000, credits: 1)], more: true, next: "again", oldest: 1_790_290_000)
-        let result = await DoubaoWorkStore.collectTimeline(fullSync: true, now: now, maxPages: 3) { _ in endless }
+        let result = try await DoubaoWorkStore.collectTimeline(fullSync: true, now: now, maxPages: 3) { _ in endless }
         XCTAssertEqual(result.items.count, 3, "服务端一直说还有下一页也不能死循环")
     }
 
+    func testCancelledCollectorDoesNotRequestAnyPage() async {
+        let context = ScanContext(providerID: "doubao-work")
+        context.cancel()
+        do {
+            _ = try await ScanContext.$current.withValue(context) {
+                try await DoubaoWorkStore.collectTimeline(fullSync: true, now: Date()) { _ in
+                    XCTFail("A stopped source must not issue another page request")
+                    return nil
+                }
+            }
+            XCTFail("Cancellation must not look like an empty completed result")
+        } catch { XCTAssertEqual(ScanFailure.classify(error), .cancelled) }
+    }
+
+    func testStopWhilePageIsInFlightRejectsItsResult() async {
+        let context = ScanContext(providerID: "doubao-work")
+        let response = page([item("1", at: 1_790_290_000, credits: 1)], more: false,
+            next: nil, oldest: 1_790_290_000)
+        do {
+            _ = try await ScanContext.$current.withValue(context) {
+                try await DoubaoWorkStore.collectTimeline(fullSync: true, now: Date()) { _ in
+                    context.cancel()
+                    return response
+                }
+            }
+            XCTFail("A response received after stop must never reach the merge")
+        } catch { XCTAssertEqual(ScanFailure.classify(error), .cancelled) }
+    }
+
+    func testStopBeforeLaterPageDoesNotReturnPartiallyFetchedRows() async {
+        let context = ScanContext(providerID: "doubao-work")
+        let first = page([item("1", at: 1_790_290_000, credits: 1)], more: true,
+            next: "next", oldest: 1_790_290_000)
+        do {
+            _ = try await ScanContext.$current.withValue(context) {
+                try await DoubaoWorkStore.collectTimeline(fullSync: true, now: Date()) { cursor in
+                    if cursor.isEmpty { return first }
+                    context.cancel()
+                    return nil
+                }
+            }
+            XCTFail("Cancellation differs from a network failure: partial rows must not be merged after stop")
+        } catch { XCTAssertEqual(ScanFailure.classify(error), .cancelled) }
+    }
+
     // MARK: - 镜像
+
+    func testCancelledSaveDoesNotPoisonNextLocalRead() async throws {
+        let file = directory.appendingPathComponent("doubao-cancelled-save.json")
+        let store = DoubaoWorkStore(fileURL: file, dataDirectory: directory)
+        let originalItem = item("1", at: 1_790_290_000, credits: 1)
+        await store.seedForTesting([originalItem])
+        let originalBytes = try Data(contentsOf: file)
+        let context = ScanContext(providerID: "doubao-work")
+        context.cancel()
+        await ScanContext.$current.withValue(context) {
+            await store.seedForTesting([])
+        }
+        let recovered = try await store.allItemsForScan()
+        XCTAssertEqual(recovered, [originalItem])
+        XCTAssertEqual(try Data(contentsOf: file), originalBytes)
+    }
 
     func testMergeOverwritesGrowingValueWithoutDuplicating() async throws {
         let file = directory.appendingPathComponent("doubao-work.json")

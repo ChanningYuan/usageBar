@@ -6,16 +6,16 @@ import usageBarCore
 public enum DoubaoWorkEnv {
     /// `~/Library/Application Support/DoubaoWork`（官网直装、无沙盒，cookie 库与 `Local State` 都在这）
     public static var dataDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        UsageRuntime.sourceHomeDirectory
             .appendingPathComponent("Library/Application Support/DoubaoWork", isDirectory: true)
     }
 
     /// 已安装的 DoubaoWork.app（/Applications 或 ~/Applications），没装返回 nil。
     public static var appURL: URL? {
-        let candidates = [
-            URL(fileURLWithPath: "/Applications/DoubaoWork.app"),
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/DoubaoWork.app"),
-        ]
+        let userApp = UsageRuntime.sourceHomeDirectory.appendingPathComponent("Applications/DoubaoWork.app")
+        let candidates = UsageRuntime.isIsolated
+            ? [userApp]
+            : [URL(fileURLWithPath: "/Applications/DoubaoWork.app"), userApp]
         return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
@@ -57,10 +57,15 @@ public struct DoubaoWorkProvider: UsageProvider {
     }
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
-        let items = await store.allItems()
+        try ScanContext.checkCancellation()
+        let items = try await store.allItemsForScan()
         // 主列表与详情页都读账本（CLAUDE.md 不变量①）：每笔的主列表记录与明细存进**同一条**账本记录
         for item in items {
-            await ledger.store(Self.ledgerEntry(for: item))
+            try ScanContext.checkCancellation()
+            guard await ledger.store(Self.ledgerEntry(for: item)) else {
+                try ScanContext.checkCancellation()
+                throw ScanFailure.readFailed
+            }
         }
         return Self.dailyRecords(from: items)
     }

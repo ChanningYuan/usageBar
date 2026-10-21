@@ -1,4 +1,5 @@
 import Foundation
+import usageBarCore
 
 /// 通过官方 CLI 查询 Codex 账号额度（0812 spec §三，取代 JSONL 扫描）。
 ///
@@ -43,7 +44,7 @@ enum CodexAppServerClient {
 
     static func discoverBinary() -> String? {
         if let c = cachedBinary, FileManager.default.isExecutableFile(atPath: c) { return c }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = UsageRuntime.sourceHomeDirectory.path
         var candidates = [
             "/opt/homebrew/bin/codex",
             "/usr/local/bin/codex",

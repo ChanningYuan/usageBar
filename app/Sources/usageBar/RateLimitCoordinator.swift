@@ -11,6 +11,7 @@ import usageBarCore
 /// 千问办公同轮刷新积分账单缓存（不是额度快照）。
 @MainActor
 enum RateLimitCoordinator {
+    static weak var usageViewModel: UsageViewModel?
 
     /// 是否允许本次采集去碰系统钥匙串。**冷启动为 false → 不弹授权框**；
     /// 用户「打开弹层 / 手动刷新 / 在设置里开启」这类主动动作才置 true（见各调用点）。
@@ -18,7 +19,31 @@ enum RateLimitCoordinator {
     static var allowsKeychainAccess = false
 
     /// 并发去重：一次采集在跑时，后来的调用直接跳过（避免同一轮启动读两遍钥匙串 = 弹两次）。
-    private static var inFlight = false
+    private static var inFlightIDs: Set<String> = []
+    private static var accountTasks: [String: Task<Void, Never>] = [:]
+    private static var activeRevisions: [String: QuotaReadGenerations.Token] = [:]
+    private static var retryAfterInvalidatedRead: Set<String> = []
+    private static var generations = QuotaReadGenerations()
+
+    static func accountRevision(for providerID: String) -> QuotaReadGenerations.Token {
+        generations.capture(RateLimitSettings.logicalKey(forProvider: providerID) ?? providerID)
+    }
+
+    static func canCommitAccountRead(_ providerID: String, revision: QuotaReadGenerations.Token) -> Bool {
+        let logical = RateLimitSettings.logicalKey(forProvider: providerID) ?? providerID
+        return generations.mayCommit(logical, token: revision,
+            enabled: RateLimitSettings.shared.isEnabled(logical), cancelled: Task.isCancelled)
+    }
+
+    /// Called when access is turned off or reset; cancelling is helpful, generation checks are decisive.
+    static func invalidateAccountRead(_ logicalID: String) {
+        generations.invalidate(logicalID)
+        retryAfterInvalidatedRead.remove(logicalID)
+        accountTasks[logicalID]?.cancel()
+        let ids = logicalID == "qoder" ? QoderRateLimitReader.providerIds : [logicalID]
+        usageViewModel?.quotaReadDisabled(ids)
+        if ["cursor", "doubao-work"].contains(logicalID) { usageViewModel?.stopReading(logicalID) }
+    }
 
     /// 某逻辑开关当前的数据源是否需要读系统钥匙串（决定冷启动要不要跳过它）。
     /// - Qoder：恒需要（token 全加密）。
@@ -34,42 +59,17 @@ enum RateLimitCoordinator {
 
     /// 采集所有已开启的 provider，写入 `RateLimitStore`。
     /// `force` = 用户主动动作，强制允许碰钥匙串（等价于把 `allowsKeychainAccess` 提前置 true）。
-    static func refreshEnabled(now: Date = Date(), force: Bool = false) async {
+    static func refreshEnabled(now: Date = Date(), force: Bool = false, includingDoubao: Bool = true) async {
+        guard UsageRuntime.allowsNetwork else { return }
         if force { allowsKeychainAccess = true }
-        guard !inFlight else { return }
-        inFlight = true
-        defer { inFlight = false }
-
         let s = RateLimitSettings.shared
         // 冷启动（allowsKeychainAccess=false）时，跳过需要钥匙串的 provider → 不弹框。
         func canRun(_ id: String) -> Bool { s.isEnabled(id) && (allowsKeychainAccess || !needsKeychain(id)) }
 
-        await withTaskGroup(of: [RateLimitSnapshot].self) { group in
-            if canRun("codex") {
-                group.addTask { [await CodexRateLimitReader().read(now: now)] }
-            }
-            if canRun("claude-code") {
-                let source = s.dataSource(for: "claude-code")
-                group.addTask { [await readClaude(source: source, now: now)] }
-            }
-            if canRun("cursor") {
-                group.addTask { [await CursorRateLimitReader().read(now: now)] }
-            }
-            if canRun("qoder") {
-                // 1 或 2 个快照：双登录不同账号时 Work / IDE 各查各的（issue #4）
-                group.addTask { await QoderRateLimitReader().readAll(now: now) }
-            }
-            if canRun("qwen-work") {
-                group.addTask { [await readQwenWork(now: now)] }
-            }
-            if canRun("doubao-work") {
-                group.addTask { [await readDoubaoWork(now: now)] }
-            }
-            if canRun("workbuddy") {
-                group.addTask { [await WorkBuddyRateLimitReader().read(now: now)] }
-            }
-            for await snaps in group {
-                store(snaps)
+        await withTaskGroup(of: Void.self) { group in
+            for id in RateLimitSettings.logicalIds where canRun(id) {
+                if id == "doubao-work" && !includingDoubao { continue }
+                group.addTask { await refreshSource(id, now: now, force: false) }
             }
         }
     }
@@ -77,7 +77,37 @@ enum RateLimitCoordinator {
     /// 单个逻辑开关立即采一次（设置里刚打开开关时用，免得用户干等 10 分钟）。
     /// 这是用户主动动作 → 允许碰钥匙串。
     static func refreshOne(_ logicalId: String, now: Date = Date()) async {
+        guard UsageRuntime.allowsNetwork else { return }
         allowsKeychainAccess = true
+        await refreshSource(logicalId, now: now, force: true)
+    }
+
+    private static func refreshSource(_ logicalId: String, now: Date, force: Bool) async {
+        guard RateLimitSettings.shared.isEnabled(logicalId) else { return }
+        let revision = generations.capture(logicalId)
+        guard inFlightIDs.insert(logicalId).inserted else {
+            if force, activeRevisions[logicalId] != revision { retryAfterInvalidatedRead.insert(logicalId) }
+            return
+        }
+        activeRevisions[logicalId] = revision
+        let task = Task { await performRead(logicalId, now: now, force: force, revision: revision) }
+        accountTasks[logicalId] = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        accountTasks[logicalId] = nil
+        activeRevisions[logicalId] = nil
+        inFlightIDs.remove(logicalId)
+        if retryAfterInvalidatedRead.remove(logicalId) != nil, RateLimitSettings.shared.isEnabled(logicalId) {
+            await refreshSource(logicalId, now: Date(), force: true)
+        }
+    }
+
+    private static func performRead(_ logicalId: String, now: Date, force: Bool,
+                                    revision: QuotaReadGenerations.Token) async {
+        guard canCommitAccountRead(logicalId, revision: revision) else { return }
+        if logicalId == "doubao-work", let usageViewModel {
+            await usageViewModel.refresh(providerID: logicalId, forceAccountRead: force, trigger: .account)
+            return
+        }
         let snap: RateLimitSnapshot?
         switch logicalId {
         case "codex":       snap = await CodexRateLimitReader().read(now: now)
@@ -85,14 +115,17 @@ enum RateLimitCoordinator {
         case "cursor":      snap = await CursorRateLimitReader().read(now: now)
         case "qoder":
             // 用户主动点「重试 / 刷新」→ 立刻解除 401 退避，别让他等到下一个退避窗口
-            QoderRateLimitReader.clearBackoff()
-            store(await QoderRateLimitReader().readAll(now: now))
+            if force { QoderRateLimitReader.clearBackoff() }
+            let snapshots = await QoderRateLimitReader().readAll(now: now)
+            guard canCommitAccountRead(logicalId, revision: revision) else { return }
+            store(snapshots)
             return
-        case "qwen-work":   snap = await readQwenWork(now: now, force: true)
-        case "doubao-work": snap = await readDoubaoWork(now: now, force: true)
+        case "qwen-work":   snap = await readQwenWork(now: now, force: force, revision: revision)
+        case "doubao-work": snap = await readDoubaoWork(now: now, force: force, revision: revision)
         case "workbuddy":   snap = await WorkBuddyRateLimitReader().read(now: now)
         default:            snap = nil
         }
+        guard canCommitAccountRead(logicalId, revision: revision) else { return }
         if let snap { store([snap]) }
     }
 
@@ -101,12 +134,13 @@ enum RateLimitCoordinator {
     /// - 三类全走桌面令牌；有分母就给百分比（套色档），没分母（充值包、活动多送）就中性色显示「剩 X」。
     /// - 「今日已用」不再做主列表药丸：它靠网页令牌，与三类额度是两条线，只在详情页 Hero 显示。
     /// - 区头右侧 `headline` = 三类之和 = 官方「剩余可用」。
-    private static func readQwenWork(now: Date = Date(), force: Bool = false) async -> RateLimitSnapshot {
+    private static func readQwenWork(now: Date = Date(), force: Bool = false,
+                                     revision: QuotaReadGenerations.Token) async -> RateLimitSnapshot {
         let store = QwenWorkBillingStore.shared
         let precise = await MainActor.run { RateLimitSettings.shared.qwenWorkPreciseMode }
         _ = await store.refresh(now: now, force: force, preciseMode: precise)
         let quota = await store.quota(now: now)
-        await MainActor.run {
+        if canCommitAccountRead("qwen-work", revision: revision) {
             QwenWorkWebSessionStatus.shared.update(quota.webSession, todaySpent: quota.todaySpent)
         }
         let windows = quota.categories.map { cat -> RateLimitWindow in
@@ -142,13 +176,33 @@ enum RateLimitCoordinator {
     ///
     /// 同一轮顺带同步逐笔积分明细——豆包工作没有本地日志，积分只能联网拿。有新增 / 变化就把镜像写进账本，
     /// 并通知主列表重算：用户刚打开开关就该看到数，不能等下一次 10 分钟刷新。
-    private static func readDoubaoWork(now: Date = Date(), force: Bool = false) async -> RateLimitSnapshot {
+    private static func readDoubaoWork(now: Date = Date(), force: Bool = false,
+                                       revision: QuotaReadGenerations.Token) async -> RateLimitSnapshot {
         let status = await DoubaoWorkStore.shared.refresh(now: now, force: force)
+        guard canCommitAccountRead("doubao-work", revision: revision) else {
+            return DoubaoWorkQuotaSnapshot.make(status, now: now)
+        }
+        var ledgerFailure: ScanFailure?
         if status.itemsChanged {
-            _ = try? await DoubaoWorkProvider().fetchDailyRecords()
-            NotificationCenter.default.post(name: .doubaoWorkLedgerDidChange, object: nil)
+            do { _ = try await DoubaoWorkProvider().fetchDailyRecords() }
+            catch { ledgerFailure = ScanFailure.classify(error) }
+        }
+        // An authorized empty result is still a valid result; do not require a positive spend.
+        if canCommitAccountRead("doubao-work", revision: revision), status.error == nil, status.lastSyncAt != nil {
+            NotificationCenter.default.post(name: .doubaoWorkLedgerDidChange,
+                object: DoubaoLedgerNotification(failure: ledgerFailure, revision: revision))
         }
         return DoubaoWorkQuotaSnapshot.make(status, now: now)
+    }
+
+    /// Called inside the provider's owned task so Stop cancels the same network work.
+    static func refreshDoubaoForRead(now: Date = Date(), force: Bool = false,
+                                     revision: QuotaReadGenerations.Token, round: Int) async throws -> DoubaoWorkSyncStatus {
+        guard canCommitAccountRead("doubao-work", revision: revision) else { throw ScanFailure.cancelled }
+        let status = await DoubaoWorkStore.shared.refresh(now: now, force: force)
+        guard canCommitAccountRead("doubao-work", revision: revision) else { throw ScanFailure.cancelled }
+        store([DoubaoWorkQuotaSnapshot.make(status, now: now)], readRound: round)
+        return status
     }
 
     /// 药丸用的紧凑数字：整数不带小数、不加千分位（"63" / "2000" / "1937.02"）。详情页小字仍用 `formatCredits`。
@@ -160,7 +214,9 @@ enum RateLimitCoordinator {
 
     /// 精确模式开关（设置页子行）。关掉时清网页令牌缓存与退避；开时立刻采一次（会弹一次 Chrome 钥匙串框）。
     static func setQwenWorkPreciseMode(_ on: Bool) {
+        invalidateAccountRead("qwen-work")
         RateLimitSettings.shared.setQwenWorkPreciseMode(on)
+        if !on { QwenWorkWebSessionStatus.shared.update(.off, todaySpent: nil) }
         Task {
             if !on { await QwenWorkBillingStore.shared.clearWebToken() }
             await refreshOne("qwen-work")
@@ -193,6 +249,7 @@ enum RateLimitCoordinator {
 
     /// 关闭逻辑开关时清掉对应快照（Qoder 清三个）。
     static func clear(_ logicalId: String) {
+        invalidateAccountRead(logicalId)
         let ids = logicalId == "qoder" ? QoderRateLimitReader.providerIds : [logicalId]
         for id in ids { RateLimitStore.shared.remove(id) }
     }
@@ -225,7 +282,7 @@ enum RateLimitCoordinator {
     }
 
     /// 一个 reader 的产出落库；Qoder 组走 `storeQoder`，其余原样写入。
-    private static func store(_ snaps: [RateLimitSnapshot]) {
+    private static func store(_ snaps: [RateLimitSnapshot], readRound: Int? = nil) {
         if snaps.first?.providerId.hasPrefix("qoder") == true {
             storeQoder(snaps)
             return
@@ -233,6 +290,7 @@ enum RateLimitCoordinator {
         for snap in snaps {
             recordHistory(snap, logical: snap.providerId)
             RateLimitStore.shared.put(snap)
+            usageViewModel?.quotaReadDidComplete(snap, round: readRound)
         }
     }
 
@@ -250,6 +308,7 @@ enum RateLimitCoordinator {
         for snap in snaps {
             recordHistory(snap, logical: snap.providerId == "qoder-ide" ? "qoder-ide" : "qoder")
             RateLimitStore.shared.put(snap)
+            usageViewModel?.quotaReadDidComplete(snap)
         }
     }
 
@@ -271,6 +330,11 @@ enum RateLimitCoordinator {
             await QuotaHistoryStore.shared.record(provider: logicalId, snapshot: snap)
         }
     }
+}
+
+struct DoubaoLedgerNotification: Sendable {
+    let failure: ScanFailure?
+    let revision: QuotaReadGenerations.Token
 }
 
 extension Notification.Name {

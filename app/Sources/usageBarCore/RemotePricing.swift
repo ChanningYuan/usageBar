@@ -72,8 +72,7 @@ public final class RemotePricing: @unchecked Sendable {
     private static let log = Logger(subsystem: "com.yuanchenyu.usageBar", category: "pricing")
 
     private var cacheDir: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("usageBar", isDirectory: true)
+        UsageRuntime.stateDirectory
     }
     private var cacheFile: URL { cacheDir.appendingPathComponent("pricing.json") }
 
@@ -97,7 +96,8 @@ public final class RemotePricing: @unchecked Sendable {
     /// ⚠️ 判定看**磁盘**不看内存：内置快照会把内存表填满，若还用「内存有没有表」判定，
     /// 装了快照的机器就再也不强拉了，价格永远停在发版日。
     public func refreshIfNeeded() async {
-        let last = UserDefaults.standard.double(forKey: Self.checkIntervalKey)
+        guard UsageRuntime.allowsNetwork else { return }
+        let last = UsageRuntime.defaults.double(forKey: Self.checkIntervalKey)
         let throttled = Date().timeIntervalSince1970 - last < Self.checkInterval
         let hasCache = hasDiskCache
         guard !throttled || !hasCache else { return }
@@ -105,7 +105,7 @@ public final class RemotePricing: @unchecked Sendable {
         var req = URLRequest(url: Self.feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         // 加固①：只有磁盘缓存在时才带 ETag。缓存没了（或从未落盘）却残留 ETag 的话，
         // 服务器回 304 空响应 → 本地永远装不上表 → 全员 $0 死锁。
-        if hasCache, let etag = UserDefaults.standard.string(forKey: Self.etagKey) {
+        if hasCache, let etag = UsageRuntime.defaults.string(forKey: Self.etagKey) {
             req.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
@@ -125,7 +125,7 @@ public final class RemotePricing: @unchecked Sendable {
         }
 
         // 无论 200/304 都记本次检查时间（304 = 已是最新）
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.checkIntervalKey)
+        UsageRuntime.defaults.set(Date().timeIntervalSince1970, forKey: Self.checkIntervalKey)
         if http.statusCode == 304 { return }
         guard http.statusCode == 200 else {
             Self.log.error("拉取失败：HTTP \(http.statusCode, privacy: .public)")
@@ -151,7 +151,7 @@ public final class RemotePricing: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         let wrote = (try? data.write(to: cacheFile, options: .atomic)) != nil
         if wrote, let etag {
-            UserDefaults.standard.set(etag, forKey: Self.etagKey)
+            UsageRuntime.defaults.set(etag, forKey: Self.etagKey)
         }
         install(parsed)
     }
@@ -190,7 +190,7 @@ public final class RemotePricing: @unchecked Sendable {
             return
         }
         // 兜底成功也算一次有效检查，记时间戳（否则有缓存的机器同一天内不会再试，白省这步）
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.checkIntervalKey)
+        UsageRuntime.defaults.set(Date().timeIntervalSince1970, forKey: Self.checkIntervalKey)
         persist(d, parsed: parsed, etag: nil)
         Self.log.notice("URLSession 被拦但 curl 兜底成功——疑似进程级网络拦截，可作为向 IT 申请放行的证据")
     }

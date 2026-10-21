@@ -1,4 +1,5 @@
 import Foundation
+import usageBarCore
 import SwiftUI
 
 /// 后台自动刷新频率（分钟），设置页「通用」段滑轨调节。
@@ -13,14 +14,14 @@ final class RefreshIntervalSettings: ObservableObject {
 
     @Published var minutes: Int {
         didSet {
-            UserDefaults.standard.set(minutes, forKey: Self.key)
+            UsageRuntime.defaults.set(minutes, forKey: Self.key)
         }
     }
 
     var interval: TimeInterval { TimeInterval(minutes * 60) }
 
     private init() {
-        let saved = UserDefaults.standard.integer(forKey: Self.key)
+        let saved = UsageRuntime.defaults.integer(forKey: Self.key)
         self.minutes = Self.range.contains(saved) ? saved : Self.defaultMinutes
     }
 }

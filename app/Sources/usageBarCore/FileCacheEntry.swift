@@ -9,6 +9,8 @@ public struct FileCacheEntry: Codable, Sendable, Equatable {
     public let filePath: String
     /// 源文件修改时间；合成条目使用事件时间
     public let mtime: Date
+    /// Optional, backward-compatible precision for cache identity. Legacy ISO dates omit subseconds.
+    public let preciseModificationTime: TimeInterval?
     /// 源文件字节数；合成条目使用稳定的内容量
     public let size: Int
     /// 按 (provider, date) 聚合后的 token 数
@@ -26,6 +28,7 @@ public struct FileCacheEntry: Codable, Sendable, Equatable {
                 qoderCredits: QoderCreditFile? = nil) {
         self.filePath = filePath
         self.mtime = mtime
+        self.preciseModificationTime = mtime.timeIntervalSince1970
         self.size = size
         self.records = records
         self.details = details

@@ -113,7 +113,7 @@ final class OutputSpeedTests: XCTestCase {
             claudeLine("user", ts: "2026-10-13T02:01:00.000Z"),
             claudeLine("assistant", ts: "2026-10-13T03:00:00.000Z", id: "m3", output: 999),      // 1 小时：电脑睡眠，剔除
         ], to: "s1.jsonl")
-        let details = ClaudeDetailScanner.detailRecords(url: url, providerId: "claude-code", attachSource: false)
+        let details = try ClaudeDetailScanner.detailRecords(url: url, providerId: "claude-code", attachSource: false)
         XCTAssertEqual(details.reduce(0) { $0 + $1.output }, 120 + 80 + 999, "计入的 token 不变：同一回复多行只计一次")
         XCTAssertEqual(sum(details), GenerationTiming(output: 120 + 80, millis: 4_000 + 2_000))
         XCTAssertTrue(details.allSatisfy { $0.timing != nil }, "新口径解析的明细一律带 timing（可为 0）")
@@ -130,7 +130,7 @@ final class OutputSpeedTests: XCTestCase {
             claudeLine("assistant", ts: "2026-08-14T09:02:01.000Z", id: "c1", output: 6, model: "claude-sonnet-4-6"),
             claudeLine("assistant", ts: "2026-08-14T09:02:05.000Z", id: "c1", output: 252, model: "claude-sonnet-4-6"),
         ], to: "q.jsonl")
-        let details = ClaudeDetailScanner.detailRecords(url: url, providerId: "qoder-cli", attachSource: false)
+        let details = try ClaudeDetailScanner.detailRecords(url: url, providerId: "qoder-cli", attachSource: false)
         let q = details.first { $0.model == "bailian/deepseek-v4-flash-tp" }!
         XCTAssertEqual(q.timing, GenerationTiming(output: 123, millis: 4_552), "开始 = 不带 usage 那行之前的用户消息，不是同一时刻的自己")
         let c = details.first { $0.model == "claude-sonnet-4-6" }!
@@ -188,6 +188,31 @@ final class OutputSpeedTests: XCTestCase {
 
     // MARK: - 千问办公 / Qoder CLI segments
 
+    func testCodexSpeedSurvivesPersistentParseReuseAfterRelaunch() async throws {
+        let home = dir.appendingPathComponent(".codex")
+        let checkpoints = dir.appendingPathComponent("checkpoints")
+        _ = try write([
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"speed-relaunch\",\"source\":\"cli\"}}",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"synthetic-model\"}}",
+            codexItem("2026-10-13T06:00:01.000Z", "message", role: "user"),
+            codexItem("2026-10-13T06:00:06.000Z", "message", role: "assistant"),
+            codexTokenCount("2026-10-13T06:00:07.000Z", total: (1_000, 100), last: (1_000, 100)),
+        ], to: ".codex/sessions/rollout-2026-10-13T14-00-00-speed-relaunch.jsonl")
+
+        for round in 0..<2 {
+            let ledger = FileMtimeCache()
+            let context = ScanContext(providerID: "codex")
+            let provider = CodexProvider(codexHome: home, cache: ledger,
+                detailScanner: CodexDetailScanner(checkpointDirectory: checkpoints),
+                checkpointDirectory: checkpoints)
+            let rows = try await ScanContext.$current.withValue(context) { try await provider.fetchDailyRecords() }
+            let details = await ledger.details(forProvider: "codex")
+            XCTAssertEqual(rows.reduce(0) { $0 + $1.token }, 1_100)
+            XCTAssertEqual(sum(details), GenerationTiming(output: 100, millis: 5_000))
+            if round == 1 { XCTAssertGreaterThan(context.snapshot().cacheHits, 0) }
+        }
+    }
+
     func testSegmentPairsRequestStartedWithCompleted() throws {
         let url = try write([
             "{\"ts\":\"2026-09-12T17:08:58.000+08:00\",\"type\":\"model.request.started\",\"request_id\":\"r1\",\"data\":{}}",
@@ -214,7 +239,7 @@ final class OutputSpeedTests: XCTestCase {
             line("r1", parent: "u1", ts: 1_780_246_609_651, role: nil, type: "reasoning"),
             line("a1", parent: "r1", ts: 1_780_246_609_657, role: "assistant", usage: true),
         ], to: "wb/s.jsonl")
-        let rows = WorkBuddyDetailScanner.parse(url: url).rows
+        let rows = try WorkBuddyDetailScanner.parse(url: url).rows
         XCTAssertEqual(rows.count, 1)
         XCTAssertEqual(rows[0].genMillis, 13_657, "开始 = 用户消息，不是只差 6 毫秒的思考行")
     }
@@ -233,7 +258,7 @@ final class OutputSpeedTests: XCTestCase {
             exec("INSERT INTO message VALUES ('\(id)', 's', \(created), '\(data)');")
         }
         sqlite3_close(db)
-        let rows = OpenCodeDB.load(dbPath: path).messages.sorted { $0.time < $1.time }
+        let rows = try OpenCodeDB.load(dbPath: path).messages.sorted { $0.time < $1.time }
         XCTAssertEqual(rows.map(\.genMillis), [27_363, nil], "回复没写完（completed 缺失）→ 不计时")
         XCTAssertEqual(rows[0].tokens.output, 616, "output 含思考，计时用同一个数")
     }
@@ -255,7 +280,7 @@ final class OutputSpeedTests: XCTestCase {
               ('3','b','assistant','\(ti)','{"model_key":"qmodel"}','1782355260000');
             """)
         sqlite3_close(db)
-        let rows = QoderIdeDetailScanner.query(dbPath: path).sorted { $0.sessionId < $1.sessionId }
+        let rows = try QoderIdeDetailScanner.query(dbPath: path).sorted { $0.sessionId < $1.sessionId }
         XCTAssertEqual(rows.map(\.genMillis), [3_191, nil], "会话 b 的第一条没有上一条 → 不计时")
     }
 }

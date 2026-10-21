@@ -173,7 +173,7 @@ public struct ClaudeOAuthUsageReader {
     }()
 
     private static func detectClaudeVersion() -> String? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = UsageRuntime.sourceHomeDirectory.path
         let candidates = ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
         guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             return nil

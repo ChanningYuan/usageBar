@@ -2,6 +2,124 @@ import Foundation
 import SQLite3
 import usageBarCore
 
+/// Shared read-only SQLite contract: bounded lock waits, coherent snapshots and true cancellation.
+/// Errors intentionally expose only categories, never SQL rows or personal paths.
+enum UsageSQLite {
+    static func sourceExists(path: String) throws -> Bool {
+        try ScanContext.checkCancellation()
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: path)
+            return true
+        } catch {
+            let category = ScanFailure.classify(error)
+            if category == .sourceMissing { return false }
+            ScanContext.current?.recordFailure(category)
+            throw category
+        }
+    }
+
+    struct Snapshot: Equatable {
+        let database: ScanFileSnapshot
+        let wal: ScanFileSnapshot?
+
+        var mtime: Date { max(database.mtime, wal?.mtime ?? .distantPast) }
+        var size: Int { database.size + (wal?.size ?? 0) }
+
+        static func capture(path: String) throws -> Snapshot {
+            let database = try ScanFileSnapshot.capture(at: URL(fileURLWithPath: path))
+            let walPath = path + "-wal"
+            let wal = FileManager.default.fileExists(atPath: walPath)
+                ? try ScanFileSnapshot.capture(at: URL(fileURLWithPath: walPath)) : nil
+            return Snapshot(database: database, wal: wal)
+        }
+
+        func verifyUnchanged(path: String) throws {
+            guard self == (try Self.capture(path: path)) else {
+                ScanContext.current?.recordFailure(.sourceChanged)
+                throw ScanFailure.sourceChanged
+            }
+        }
+    }
+
+    private final class ProgressState {
+        let context = ScanContext.current
+        var cancelled: Bool { Task.isCancelled || context?.isCancellationRequested == true }
+    }
+
+    static func read<T>(path: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        try ScanContext.checkCancellation()
+        ScanContext.current?.setStage(.reading)
+        var handle: OpaquePointer?
+        let code = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil)
+        guard code == SQLITE_OK, let database = handle else {
+            if let handle { sqlite3_close(handle) }
+            throw failure(code)
+        }
+        defer { sqlite3_close(database) }
+        // Do not wait indefinitely on an exclusive writer; the user can retry this tool.
+        sqlite3_busy_timeout(database, 250)
+        let progress = ProgressState()
+        let pointer = Unmanaged.passRetained(progress).toOpaque()
+        defer {
+            sqlite3_progress_handler(database, 0, nil, nil)
+            Unmanaged<ProgressState>.fromOpaque(pointer).release()
+        }
+        sqlite3_progress_handler(database, 1_000, { opaque in
+            guard let opaque else { return 0 }
+            return Unmanaged<ProgressState>.fromOpaque(opaque).takeUnretainedValue().cancelled ? 1 : 0
+        }, pointer)
+        try execute("BEGIN", database: database)
+        do {
+            let result = try body(database)
+            try ScanContext.checkCancellation()
+            try execute("COMMIT", database: database)
+            return result
+        } catch {
+            sqlite3_exec(database, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    static func prepare(_ sql: String, database: OpaquePointer) throws -> OpaquePointer {
+        try ScanContext.checkCancellation()
+        var statement: OpaquePointer?
+        let code = sqlite3_prepare_v2(database, sql, -1, &statement, nil)
+        guard code == SQLITE_OK, let statement else {
+            if let statement { sqlite3_finalize(statement) }
+            try ScanContext.checkCancellation()
+            throw failure(code)
+        }
+        return statement
+    }
+
+    static func next(_ statement: OpaquePointer) throws -> Bool {
+        try ScanContext.checkCancellation()
+        let code = sqlite3_step(statement)
+        try ScanContext.checkCancellation()
+        if code == SQLITE_ROW { return true }
+        if code == SQLITE_DONE { return false }
+        throw failure(code)
+    }
+
+    private static func execute(_ sql: String, database: OpaquePointer) throws {
+        let code = sqlite3_exec(database, sql, nil, nil, nil)
+        try ScanContext.checkCancellation()
+        guard code == SQLITE_OK else { throw failure(code) }
+    }
+
+    private static func failure(_ code: Int32) -> ScanFailure {
+        let category: ScanFailure
+        switch code & 0xff {
+        case SQLITE_PERM, SQLITE_AUTH: category = .permissionDenied
+        case SQLITE_CORRUPT, SQLITE_NOTADB: category = .malformedData
+        case SQLITE_ERROR, SQLITE_SCHEMA: category = .unsupportedFormat
+        default: category = .databaseUnavailable
+        }
+        ScanContext.current?.recordFailure(category)
+        return category
+    }
+}
+
 /// Qoder IDE provider(SharedClientCache SQLite 版)
 ///
 /// 数据源:`~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db`
@@ -36,7 +154,7 @@ public struct QoderIdeProvider: UsageProvider {
     public var family: String? { "qoder" }
 
     private var dbPath: String {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = UsageRuntime.sourceHomeDirectory
         return home
             .appendingPathComponent("Library/Application Support/Qoder/SharedClientCache/cache/db/local.db")
             .path
@@ -45,60 +163,38 @@ public struct QoderIdeProvider: UsageProvider {
     public init() {}
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
+        try ScanContext.checkCancellation()
         let path = dbPath
         // SQLite WAL 模式下,新写入先进 db-wal,主 db 文件 mtime 不更新直到 checkpoint。
         // 必须合并 db + db-wal 两个文件做 cache key,否则 IDE 写新消息 usageBar 看不到。
         // 实测 bug:2026-05-28 用户在 Qoder IDE 发消息后,db mtime 仍是 5/27,wal mtime 才是 5/28。
-        guard let meta = sqliteMetadataWithWAL(dbPath: path) else { return [] }
+        guard try UsageSQLite.sourceExists(path: path) else { return [] }
+        let meta = try UsageSQLite.Snapshot.capture(path: path)
 
+        let records: [FileDailyRecord]
         if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size) {
-
-        // v0.3.33：明细落进持久账本（详情页从此读账本，源被清理/锁住也能展开）。
-        // 写成一条**合成条目**（非真实路径 + 每轮覆盖），不参与 mtime 缓存命中。
-        // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的那条快路径也要写，
-        // 否则第二轮起就再也不更新明细（首扫恰好没数据的 provider 会永远空着）。
-        await Self.storeDetails(QoderIdeDetailScanner.shared)
-            return entry.records
+            records = entry.records
+        } else {
+            records = try parseDB(path: path)
         }
-
-        let records = (try? parseDB(path: path)) ?? []
-        let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)
-        await FileMtimeCache.shared.store(entry)
-
-
-        // v0.3.33：明细落进持久账本（详情页从此读账本，源被清理/锁住也能展开）。
-        // 写成一条**合成条目**（非真实路径 + 每轮覆盖），不参与 mtime 缓存命中。
-        // ⚠️ 必须在**所有** return 之前写：命中 mtime 缓存的那条快路径也要写，
-        // 否则第二轮起就再也不更新明细（首扫恰好没数据的 provider 会永远空着）。
-        await Self.storeDetails(QoderIdeDetailScanner.shared)
+        let details = try await QoderIdeDetailScanner.shared.allDetails()
+        try meta.verifyUnchanged(path: path)
+        var entries = [FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size, records: records)]
+        entries.append(FileCacheEntry(
+            filePath: "usagebar://detail-ledger/qoder-ide", mtime: Date(), size: details.count,
+            records: [], details: details))
+        try ScanContext.checkCancellation()
+        guard await FileMtimeCache.shared.storeBatch(entries) else {
+            try ScanContext.checkCancellation()
+            throw ScanFailure.readFailed
+        }
         return records
-    }
-
-    /// 合并 db 主文件和 db-wal 文件的元数据,得到一个能感知 WAL 变化的 cache key。
-    /// - mtime 取两者最大值(db checkpoint 或 wal 写入,谁新用谁)
-    /// - size 取两者之和(wal 增长即可触发 cache miss)
-    private func sqliteMetadataWithWAL(dbPath: String) -> (mtime: Date, size: Int)? {
-        guard let db = FileMetadata.read(at: dbPath) else { return nil }
-        let wal = FileMetadata.read(at: dbPath + "-wal")
-        let mtime = max(db.mtime, wal?.mtime ?? Date.distantPast)
-        let size = db.size + (wal?.size ?? 0)
-        return (mtime, size)
     }
 
     /// 用系统 SQLite3 库读取(macOS 自带,无需链接配置)。
     /// 以 read-only 模式打开(URI),允许 WAL 并发,不干扰 Qoder 自身写入。
     private func parseDB(path: String) throws -> [FileDailyRecord] {
-        // URI 形式:`file:<path>?mode=ro&immutable=0&nolock=0`(留 nolock=0 让 WAL 工作)
-        // 注意 path 里如果有特殊字符需要 percent-encode,但应用路径稳定,简化处理
-        let uri = "file:\(path)?mode=ro"
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
-        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return []
-        }
-        defer { sqlite3_close(db) }
-
+        try UsageSQLite.read(path: path) { db in
         let sql = """
         SELECT gmt_create, token_info
           FROM chat_message
@@ -106,16 +202,12 @@ public struct QoderIdeProvider: UsageProvider {
            AND token_info IS NOT NULL
            AND token_info != ''
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            if let stmt { sqlite3_finalize(stmt) }
-            return []
-        }
+        let stmt = try UsageSQLite.prepare(sql, database: db)
         defer { sqlite3_finalize(stmt) }
 
         var dailyTotals: [String: Int] = [:]
         var dailyCached: [String: Int] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try UsageSQLite.next(stmt) {
             let gmtMs = sqlite3_column_int64(stmt, 0)
             guard let cStr = sqlite3_column_text(stmt, 1) else { continue }
             let tokenInfoStr = String(cString: cStr)
@@ -131,6 +223,7 @@ public struct QoderIdeProvider: UsageProvider {
 
         return dailyTotals.map { (date, token) in
             FileDailyRecord(provider: id, date: date, token: token, cachedToken: dailyCached[date] ?? 0)
+        }
         }
     }
 
@@ -150,15 +243,6 @@ public struct QoderIdeProvider: UsageProvider {
         //   output           = completion
         //   total            = (prompt - cached) + 0 + cached + completion = prompt + completion
         return (prompt + completion, cached)
-    }
-
-    /// 把 scanner 的全量明细写进账本（合成 key，每轮覆盖）。
-    private static func storeDetails(_ scanner: QoderIdeDetailScanner) async {
-        let details = await scanner.allDetails()
-        guard !details.isEmpty else { return }
-        await FileMtimeCache.shared.store(FileCacheEntry(
-            filePath: "usagebar://detail-ledger/qoder-ide", mtime: Date(), size: details.count,
-            records: [], details: details))
     }
 
 }

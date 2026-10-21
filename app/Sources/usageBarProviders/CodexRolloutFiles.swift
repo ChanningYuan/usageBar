@@ -50,8 +50,8 @@ enum CodexRolloutFiles {
 
     /// 活跃 + 归档两处的 rollout 文件：按文件名去重，按文件名排序
     /// （`rollout-{ISO时间}-{uuid}` 字典序 == 时间序 → 父会话一定排在它的 fork 之前）。
-    static func list(sessionsDir: URL, requirePath: String? = nil) -> [File] {
-        let fm = FileManager.default
+    static func list(sessionsDir: URL, requirePath: String? = nil) throws -> [File] {
+        try ScanContext.checkCancellation()
         func isRollout(_ url: URL) -> Bool {
             guard url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") else { return false }
             if let req = requirePath, !url.path.contains(req) { return false }
@@ -60,9 +60,9 @@ enum CodexRolloutFiles {
         struct Candidate { let url: URL; let mtime: Date; let size: Int; let archived: Bool }
 
         var best: [String: Candidate] = [:]
-        func consider(_ url: URL, archived: Bool) {
-            let m = FileMetadata.read(at: url.path)
-            let cand = Candidate(url: url, mtime: m?.mtime ?? .distantPast, size: m?.size ?? 0, archived: archived)
+        func consider(_ url: URL, archived: Bool) throws {
+            let m = try ScanFileSnapshot.capture(at: url)
+            let cand = Candidate(url: url, mtime: m.mtime, size: m.size, archived: archived)
             guard let cur = best[url.lastPathComponent] else {
                 best[url.lastPathComponent] = cand
                 return
@@ -74,12 +74,12 @@ enum CodexRolloutFiles {
             if better { best[url.lastPathComponent] = cand }
         }
 
-        if fm.fileExists(atPath: sessionsDir.path) {
-            for url in JSONLReader.findFiles(under: sessionsDir, where: isRollout) { consider(url, archived: false) }
+        for url in try JSONLReader.findFiles(under: sessionsDir, where: isRollout) {
+            try consider(url, archived: false)
         }
         let archivedDir = archivedDir(forSessions: sessionsDir)
-        if fm.fileExists(atPath: archivedDir.path) {
-            for url in JSONLReader.findFiles(under: archivedDir, where: isRollout) { consider(url, archived: true) }
+        for url in try JSONLReader.findFiles(under: archivedDir, where: isRollout) {
+            try consider(url, archived: true)
         }
 
         return best.keys.sorted().map { name in

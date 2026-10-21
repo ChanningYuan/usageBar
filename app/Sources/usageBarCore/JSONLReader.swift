@@ -12,10 +12,12 @@ import Foundation
 public enum JSONLReader {
 
     /// 逐行读 JSONL 文件，把每行 parse 成 `[String: Any]` 后回调。
-    /// 解析失败的行静默跳过（与 ai-token-stats.sh node 实现一致）。
+    /// 纯解析时跳过损坏行；生产扫描会在读完文件后报告不完整，禁止部分结果覆盖历史。
+    /// IO、源文件变动和停止请求必须向上传递。
     ///
-    /// `lineNeedle`：字节级预筛子串（0709 spec R3）。非 nil 时，行内**不含**该子串的行直接跳过
-    /// `Data` 拷贝 + JSON 解析——日志里 99% 是与计量无关的内容行，全量解析是首扫慢的主因之一。
+    /// `lineNeedle`：字节级预筛子串（0709 spec R3）。非 nil 时，不匹配的行不进入业务回调。
+    /// 无 ScanContext 的纯解析可同时跳过 JSON 校验；生产扫描仍校验整份文件，以免把截断后
+    /// 丢失关键词的损坏行误认为无关内容。性能基线必须测生产上下文，不可只测纯解析。
     /// ⚠️ 判据必须满足「目标行必然包含该子串」：只允许误放行（内容里恰好含关键字 → 多解析一行，
     /// 由回调里的结构 guard 兜住，不影响口径），**绝不允许漏掉目标行**。对拍单测锁此不变量。
     public static func forEachLine(
@@ -23,31 +25,81 @@ public enum JSONLReader {
         lineNeedle: String? = nil,
         body: (_ obj: [String: Any]) throws -> Void
     ) throws {
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let needle: [UInt8] = lineNeedle.map { Array($0.utf8) } ?? []
+        let validatesSkippedLines = ScanContext.current != nil
+        try forEachLineBytes(at: url) { line in
+            let matches = needle.isEmpty || (line.count >= needle.count && needle.withUnsafeBytes { np in
+                memmem(line.baseAddress!, line.count, np.baseAddress!, needle.count) != nil
+            })
+            // A malformed usage record can lose its needle through truncation.
+            guard matches || validatesSkippedLines else { return }
+            let slice = Data(line)
+            if let obj = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
+                if matches { try body(obj) }
+            } else {
+                ScanContext.current?.malformedLine()
+            }
+        }
+    }
+
+    /// Raw, nonempty line bytes, excluding only LF. In particular CR, spacing, key order,
+    /// and a final line without LF are preserved for consumers with existing byte identities.
+    /// Traversal does not build an array of every line before its first cancellation check.
+    public static func forEachRawLine(at url: URL, body: (_ line: Data) throws -> Void) throws {
+        try forEachLineBytes(at: url) { line in try body(Data(line)) }
+    }
+
+    /// Decode every line once, with a lazy check against that same line's original bytes.
+    /// Two consumers can preserve different literal-prefilter semantics without decoding
+    /// the whole file twice. The byte predicate is valid only during this synchronous call.
+    public static func forEachDecodedLine(
+        at url: URL,
+        body: (_ obj: [String: Any], _ rawLineContains: (String) -> Bool) throws -> Void
+    ) throws {
+        try forEachLineBytes(at: url) { line in
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else {
+                ScanContext.current?.malformedLine()
+                return
+            }
+            try body(obj) { needle in
+                let bytes = Array(needle.utf8)
+                guard !bytes.isEmpty else { return true }
+                return line.count >= bytes.count && bytes.withUnsafeBytes { np in
+                    memmem(line.baseAddress!, line.count, np.baseAddress!, bytes.count) != nil
+                }
+            }
+        }
+    }
+
+    private static func forEachLineBytes(
+        at url: URL,
+        body: (_ line: UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        try ScanContext.checkCancellation()
+        let context = ScanContext.current
+        context?.beginFile()
+        let malformedBefore = context?.snapshot().malformedLines ?? 0
+        do {
+        let before = try ScanFileSnapshot.capture(at: url)
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        context?.setStage(.parsing)
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             let bytes = base.assumingMemoryBound(to: UInt8.self)
-
-            // memmem 是 libc 的高效子串搜索；needle 为空 = 不预筛，恒放行
-            func lineMatches(_ start: Int, _ len: Int) -> Bool {
-                guard !needle.isEmpty else { return true }
-                guard len >= needle.count else { return false }
-                return needle.withUnsafeBytes { np in
-                    memmem(base.advanced(by: start), len, np.baseAddress!, needle.count) != nil
-                }
-            }
             func handle(_ start: Int, _ len: Int) throws {
-                guard len > 0, lineMatches(start, len) else { return }
-                let slice = Data(bytes: bytes.advanced(by: start), count: len)
-                if let obj = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
-                    try body(obj)
-                }
+                try ScanContext.checkCancellation()
+                guard len > 0 else { return }
+                try body(UnsafeRawBufferPointer(start: base.advanced(by: start), count: len))
             }
 
             var lineStart = 0
+            var reportedBytes = 0
             for i in 0..<data.count {
+                if i - reportedBytes >= 65_536 {
+                    try ScanContext.checkCancellation()
+                    context?.processedBytes(i - reportedBytes)
+                    reportedBytes = i
+                }
                 if bytes[i] == 0x0A {  // '\n'
                     try handle(lineStart, i - lineStart)
                     lineStart = i + 1
@@ -55,6 +107,18 @@ public enum JSONLReader {
             }
             // 尾行无换行
             try handle(lineStart, data.count - lineStart)
+            context?.processedBytes(data.count - reportedBytes)
+        }
+        try before.verifyUnchanged(at: url)
+        // Do not change standalone parser semantics. Production scans always carry a
+        // context; failing before returning prevents later files from resetting the
+        // current-file guard and accidentally committing a tainted combined result.
+        if let context, context.snapshot().malformedLines > malformedBefore { throw ScanFailure.malformedData }
+        context?.finishedFile()
+        } catch {
+            let failure = ScanFailure.classify(error)
+            ScanContext.current?.recordFailure(failure)
+            throw failure
         }
     }
 
@@ -65,6 +129,7 @@ public enum JSONLReader {
         body: (_ obj: [String: Any]) throws -> Void
     ) throws {
         for url in urls {
+            try ScanContext.checkCancellation()
             try forEachLine(at: url, lineNeedle: lineNeedle, body: body)
         }
     }
@@ -78,18 +143,44 @@ public enum JSONLReader {
         under root: URL,
         includeHidden: Bool = false,
         where predicate: (URL) -> Bool
-    ) -> [URL] {
+    ) throws -> [URL] {
+        try ScanContext.checkCancellation()
+        ScanContext.current?.setStage(.discovering)
+        do {
+        // An absent optional source is normal; permission errors are not an empty directory.
+        do { _ = try FileManager.default.attributesOfItem(atPath: root.path) }
+        catch {
+            if ScanFailure.classify(error) == .sourceMissing { return [] }
+            throw error
+        }
         let options: FileManager.DirectoryEnumerationOptions = includeHidden ? [] : [.skipsHiddenFiles]
+        var enumerationFailure: ScanFailure?
         guard let enumerator = FileManager.default.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: options
-        ) else { return [] }
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: options,
+            errorHandler: { _, error in
+                enumerationFailure = ScanFailure.classify(error)
+                return false
+            }
+        ) else { throw ScanFailure.readFailed }
         var out: [URL] = []
         for case let url as URL in enumerator {
-            if predicate(url) { out.append(url) }
+            try ScanContext.checkCancellation()
+            if predicate(url) {
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile == true else { continue }
+                out.append(url)
+                ScanContext.current?.discoveredFile(byteCount: values.fileSize ?? 0)
+            }
         }
+        if let enumerationFailure { throw enumerationFailure }
         return out
+        } catch {
+            let failure = ScanFailure.classify(error)
+            ScanContext.current?.recordFailure(failure)
+            throw failure
+        }
     }
 }
 

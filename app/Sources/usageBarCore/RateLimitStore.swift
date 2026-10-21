@@ -20,8 +20,7 @@ public final class RateLimitStore: ObservableObject {
     /// 磁盘路径（与 FileMtimeCache 同目录）
     public static var diskPath: URL {
         let fm = FileManager.default
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("usageBar", isDirectory: true)
+        let dir = UsageRuntime.stateDirectory
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }

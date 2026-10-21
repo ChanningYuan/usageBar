@@ -1,39 +1,40 @@
 import Foundation
+import usageBarCore
 import SwiftUI
 
 /// 账号额度监测开关（v0.3.24，持久化 UserDefaults）。
 ///
 /// 逻辑开关：`codex` / `claude-code` / `qoder` / `qwen-work` / `doubao-work` / `cursor` / `workbuddy`。
-/// - Codex **默认开**（纯本地读日志，零联网、零风险）。
-/// - Claude / Qoder / 千问办公 **默认关**——首次开启涉及联网和/或读系统钥匙串，
-///   让用户主动开、并预告代价（见设置说明文案）。
+/// - 新安装默认关闭账号额度读取；用户主动开启并查看数据访问说明。
+/// - 已有明确选择优先保留；有历史但没有保存过选择的升级用户延续旧默认。
+/// - 本地用量日志读取与账号额度开关分开，不因未开启额度而停止本地统计。
 ///
-/// Qoder 是一个逻辑开关，但覆盖三个 provider 实例（CLI / Work / IDE 共享账号额度）。
+/// Qoder 是一个逻辑开关，但 CLI / IDE 各读取自己的账号额度，不跨账号复制。
 @MainActor
 final class RateLimitSettings: ObservableObject {
     static let shared = RateLimitSettings()
 
-    /// 逻辑开关 id（≠ provider 实例 id：qoder 覆盖三实例）
+    /// 逻辑开关 id（≠ provider 实例 id：qoder 覆盖 CLI / IDE）
     static let logicalIds = ["codex", "claude-code", "qoder", "qwen-work", "doubao-work", "cursor", "workbuddy"]
-    /// 默认开：零钥匙串的三个（Codex 读日志、WorkBuddy 读明文文件、Cursor 读明文 SQLite）。
+    /// 升级用户保留原默认：这些来源可能联网，真正的新用户需主动开启。
     /// Claude / Qoder / 千问办公 / 豆包工作涉及钥匙串授权，默认关，让用户主动开 + 走引导。
     /// ⚠️ 豆包工作的额度**和积分**都靠这一个开关（没有本地日志可读）：关着时主列表那一行没有数，只挂「去开启」。
     static let defaultEnabled: Set<String> = ["codex", "workbuddy", "cursor"]
 
     @Published private(set) var enabled: Set<String> {
-        didSet { UserDefaults.standard.set(Array(enabled), forKey: Keys.enabled) }
+        didSet { UsageRuntime.defaults.set(Array(enabled), forKey: Keys.enabled) }
     }
 
     /// 每个逻辑 provider 选用的数据源（只有 Claude 有多选：statusline/cli/oauth）。
     /// 其余 provider 数据源唯一，不进这个 dict。Qoder 是 API + 自动降级，reader 内部处理，也不进。
     @Published private(set) var dataSources: [String: String] {
-        didSet { UserDefaults.standard.set(dataSources, forKey: Keys.dataSources) }
+        didSet { UsageRuntime.defaults.set(dataSources, forKey: Keys.dataSources) }
     }
 
     /// 已完整走过引导配置的逻辑开关（曾确认过一次）。用于**再次开启时不重弹引导 sheet**——
     /// 用户配置过、授权过一次后，关掉再开还弹引导框很奇怪（用户反馈）。
     @Published private(set) var configured: Set<String> {
-        didSet { UserDefaults.standard.set(Array(configured), forKey: Keys.configured) }
+        didSet { UsageRuntime.defaults.set(Array(configured), forKey: Keys.configured) }
     }
 
     /// Claude 数据源三选，默认 statusline（零弹窗、零副作用）
@@ -44,7 +45,7 @@ final class RateLimitSettings: ObservableObject {
     /// （首次弹一次「Chrome Safe Storage」钥匙串授权）。只影响详情页的「今日已用 / 按会话积分」，
     /// 主列表三颗药丸（每日 / 周期 / 长期）走桌面令牌，与它无关。
     @Published private(set) var qwenWorkPreciseMode: Bool {
-        didSet { UserDefaults.standard.set(qwenWorkPreciseMode, forKey: Keys.qwenWorkPreciseMode) }
+        didSet { UsageRuntime.defaults.set(qwenWorkPreciseMode, forKey: Keys.qwenWorkPreciseMode) }
     }
 
     private enum Keys {
@@ -60,18 +61,23 @@ final class RateLimitSettings: ObservableObject {
     }
 
     private init() {
-        qwenWorkPreciseMode = UserDefaults.standard.bool(forKey: Keys.qwenWorkPreciseMode)
-        if let arr = UserDefaults.standard.array(forKey: Keys.enabled) as? [String] {
+        qwenWorkPreciseMode = UsageRuntime.defaults.bool(forKey: Keys.qwenWorkPreciseMode)
+        if let arr = UsageRuntime.defaults.array(forKey: Keys.enabled) as? [String] {
             enabled = Set(arr.filter { Self.logicalIds.contains($0) })
         } else {
-            enabled = Self.defaultEnabled
+            let hasExistingHistory = FileManager.default.fileExists(
+                atPath: UsageRuntime.stateDirectory.appendingPathComponent("file-cache.json").path)
+            let initialEnabled: Set<String> = hasExistingHistory ? Self.defaultEnabled : []
+            enabled = initialEnabled
+            // Save this before the first scan creates a ledger: restarting must not enable networking.
+            UsageRuntime.defaults.set(Array(initialEnabled), forKey: Keys.enabled)
         }
-        if let d = UserDefaults.standard.dictionary(forKey: Keys.dataSources) as? [String: String] {
+        if let d = UsageRuntime.defaults.dictionary(forKey: Keys.dataSources) as? [String: String] {
             dataSources = d
         } else {
             dataSources = Self.defaultDataSources
         }
-        configured = Set((UserDefaults.standard.array(forKey: Keys.configured) as? [String]) ?? [])
+        configured = Set((UsageRuntime.defaults.array(forKey: Keys.configured) as? [String]) ?? [])
     }
 
     /// 该逻辑开关是否已完整配置过一次（决定再次开启要不要弹引导 sheet）
@@ -114,6 +120,7 @@ final class RateLimitSettings: ObservableObject {
         let was = enabled.contains(logicalId)
         guard was != on else { return false }
         if on { enabled.insert(logicalId) } else { enabled.remove(logicalId) }
+        if !on { RateLimitCoordinator.invalidateAccountRead(logicalId) }
         return true
     }
 }

@@ -44,7 +44,7 @@ final class LedgerConsistencyTests: XCTestCase {
         ]
         try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
 
-        let details = ClaudeDetailScanner.detailRecords(url: url, providerId: "claude-code", attachSource: false)
+        let details = try ClaudeDetailScanner.detailRecords(url: url, providerId: "claude-code", attachSource: false)
         let detailTotal = details.reduce(0) { $0 + $1.tokens.total }
         let fiveMin = details.reduce(0) { $0 + $1.cacheCreate5m }
         let oneHour = details.reduce(0) { $0 + $1.cacheCreate1h }

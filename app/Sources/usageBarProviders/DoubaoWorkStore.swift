@@ -32,16 +32,16 @@ public enum DoubaoWorkKeychainBackoff {
     public static let duration: TimeInterval = 6 * 3600
 
     public static func deniedUntil(now: Date = Date()) -> Date? {
-        guard let until = UserDefaults.standard.object(forKey: key) as? Date, until > now else { return nil }
+        guard let until = UsageRuntime.defaults.object(forKey: key) as? Date, until > now else { return nil }
         return until
     }
 
     public static func noteDenied(now: Date = Date()) {
-        UserDefaults.standard.set(now.addingTimeInterval(duration), forKey: key)
+        UsageRuntime.defaults.set(now.addingTimeInterval(duration), forKey: key)
     }
 
     public static func clear() {
-        UserDefaults.standard.removeObject(forKey: key)
+        UsageRuntime.defaults.removeObject(forKey: key)
     }
 }
 
@@ -90,12 +90,13 @@ public actor DoubaoWorkStore {
     /// 钥匙串派生的 AES 密钥，只放内存：每轮刷新重读 cookie，但不每轮碰钥匙串
     private var cachedKey: Data?
     private var loaded = false
+    private var localReadFailure: ScanFailure?
+    private var localSaveFailure: ScanFailure?
     private var refreshInFlight = false
     private var lastRefreshAt: Date?
 
     public static var defaultPath: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("usageBar", isDirectory: true)
+        UsageRuntime.stateDirectory
             .appendingPathComponent("doubao-work.json")
     }
 
@@ -118,6 +119,18 @@ public actor DoubaoWorkStore {
         return items.values.sorted { $0.occurredAt > $1.occurredAt }
     }
 
+    /// Initialization must distinguish a missing mirror from one that cannot be read safely.
+    public func allItemsForScan() throws -> [DoubaoWorkUsageItem] {
+        try ScanContext.checkCancellation()
+        loadIfNeeded()
+        if let failure = localReadFailure ?? localSaveFailure {
+            ScanContext.current?.recordFailure(failure)
+            throw failure
+        }
+        try ScanContext.checkCancellation()
+        return items.values.sorted { $0.occurredAt > $1.occurredAt }
+    }
+
     /// 重置授权：丢掉内存里的密钥与退避。**消耗历史保留**（同千问办公：历史是用户要的本地记录）。
     public func clearAuthCache() {
         cachedKey = nil
@@ -132,17 +145,25 @@ public actor DoubaoWorkStore {
     /// - 30 秒内的重复调用直接返回缓存（「打开弹层 + 主刷新」常常同时触发）。
     @discardableResult
     public func refresh(now: Date = Date(), force: Bool = false) async -> DoubaoWorkSyncStatus {
+        if let stopped = cancelledRefreshStatus() { return stopped }
         loadIfNeeded()
+        if let stopped = cancelledRefreshStatus() { return stopped }
         if force { DoubaoWorkKeychainBackoff.clear() }
         if !force, let lastRefreshAt, now.timeIntervalSince(lastRefreshAt) < 30 { return status() }
         // actor 在网络 await 期间可重入：显式拦住并发刷新，别一轮发两组请求
         guard !refreshInFlight else { return status() }
         refreshInFlight = true
-        defer { refreshInFlight = false }
+        defer {
+            refreshInFlight = false
+            do { try ScanContext.checkCancellation() }
+            catch { lastRefreshAt = nil }
+        }
         lastRefreshAt = now
 
         let cookie: String
-        switch acquireCookie(now: now) {
+        let cookieOutcome = acquireCookie(now: now)
+        if let stopped = cancelledRefreshStatus() { return stopped }
+        switch cookieOutcome {
         case .failed(let error):
             lastError = error
             return status()
@@ -151,7 +172,9 @@ public actor DoubaoWorkStore {
         }
 
         let context = DoubaoWorkAPI.RequestContext.current(dataDirectory: dataDirectory)
-        switch await DoubaoWorkAPI.fetchQuota(cookie: cookie, context: context) {
+        let quotaResponse = await DoubaoWorkAPI.fetchQuota(cookie: cookie, context: context)
+        if let stopped = cancelledRefreshStatus() { return stopped }
+        switch quotaResponse {
         case .loggedOut:
             lastError = .loggedOut
             return status()
@@ -169,12 +192,26 @@ public actor DoubaoWorkStore {
 
         let account = quota?.accountHash ?? "unknown"
         let fullSync = !fullySyncedAccounts.contains(account)
-        let result = await Self.collectTimeline(fullSync: fullSync, now: now) { cursor in
-            guard case .ok(let data) = await DoubaoWorkAPI.fetchTimeline(cursor: cursor, cookie: cookie, context: context)
-            else { return nil }
-            return DoubaoWorkAPI.parseTimeline(data)
+        let result: (items: [DoubaoWorkUsageItem], complete: Bool)
+        do {
+            result = try await Self.collectTimeline(fullSync: fullSync, now: now) { cursor in
+                guard case .ok(let data) = await DoubaoWorkAPI.fetchTimeline(cursor: cursor, cookie: cookie, context: context)
+                else { return nil }
+                return DoubaoWorkAPI.parseTimeline(data)
+            }
+        } catch {
+            // The collector throws only cancellation. Keep all previously confirmed values,
+            // and allow the user's immediate retry to perform real work instead of throttling.
+            lastRefreshAt = nil
+            return status()
         }
-        let changed = merge(result.items)
+        if let stopped = cancelledRefreshStatus() { return stopped }
+        let changed: Bool
+        do { changed = try mergeForRefresh(result.items) }
+        catch {
+            lastRefreshAt = nil
+            return status()
+        }
         if result.complete {
             if fullSync { fullySyncedAccounts.insert(account) }
             lastSyncAt = now
@@ -187,6 +224,33 @@ public actor DoubaoWorkStore {
                                     error: lastError, itemsChanged: changed)
     }
 
+    private func cancelledRefreshStatus() -> DoubaoWorkSyncStatus? {
+        do {
+            try ScanContext.checkCancellation()
+            return nil
+        } catch {
+            lastRefreshAt = nil
+            return DoubaoWorkSyncStatus(quota: quota, quotaFetchedAt: quotaFetchedAt, lastSyncAt: lastSyncAt,
+                error: lastError, itemsChanged: false)
+        }
+    }
+
+    /// Stage changes privately so a stop during a large merge cannot mutate the visible mirror.
+    private func mergeForRefresh(_ incoming: [DoubaoWorkUsageItem]) throws -> Bool {
+        var updated = items
+        var changed = false
+        for item in incoming {
+            try ScanContext.checkCancellation()
+            if updated[item.itemId] != item {
+                updated[item.itemId] = item
+                changed = true
+            }
+        }
+        try ScanContext.checkCancellation()
+        items = updated
+        return changed
+    }
+
     /// 翻页拉明细。
     ///
     /// - 首次（这个账号从没完整同步过）：翻到 `has_more == false`，拿满服务端的 30 天。
@@ -195,11 +259,15 @@ public actor DoubaoWorkStore {
     static func collectTimeline(
         fullSync: Bool, now: Date, maxPages: Int = DoubaoWorkStore.maxPages,
         fetch: @Sendable (String) async -> DoubaoWorkTimelinePage?
-    ) async -> (items: [DoubaoWorkUsageItem], complete: Bool) {
+    ) async throws -> (items: [DoubaoWorkUsageItem], complete: Bool) {
+        try ScanContext.checkCancellation()
         var collected: [DoubaoWorkUsageItem] = []
         var cursor = ""
         for _ in 0..<maxPages {
-            guard let page = await fetch(cursor) else { return (collected, false) }
+            try ScanContext.checkCancellation()
+            let response = await fetch(cursor)
+            try ScanContext.checkCancellation()
+            guard let page = response else { return (collected, false) }
             collected += page.items
             guard page.hasMore, let next = page.nextCursor, !next.isEmpty else { return (collected, true) }
             if !fullSync, let oldest = page.oldest, now.timeIntervalSince(oldest) > incrementalHorizon {
@@ -286,22 +354,39 @@ public actor DoubaoWorkStore {
 
     private func loadIfNeeded() {
         guard !loaded else { return }
-        loaded = true
-        guard let data = try? Data(contentsOf: fileURL) else { return }
+        do {
+        guard try UsageSQLite.sourceExists(path: fileURL.path) else {
+            loaded = true
+            localReadFailure = nil
+            return
+        }
+        let snapshot = try ScanFileSnapshot.capture(at: fileURL)
+        let data = try Data(contentsOf: fileURL)
         let decoder = JSONDecoder()
         // 毫秒精度：ISO8601 会丢掉毫秒，读回来的笔与新拉的笔永远「不相等」，每轮都被当成有变化
         decoder.dateDecodingStrategy = .millisecondsSince1970
-        guard let cache = try? decoder.decode(CacheFile.self, from: data),
-              cache.version == Self.cacheVersion else { return }
+        let cache = try decoder.decode(CacheFile.self, from: data)
+        guard cache.version == Self.cacheVersion else { throw ScanFailure.cacheIncompatible }
+        try snapshot.verifyUnchanged(at: fileURL)
+        try ScanContext.checkCancellation()
         quota = cache.quota
         quotaFetchedAt = cache.quotaFetchedAt
         lastSyncAt = cache.lastSyncAt
         fullySyncedAccounts = Set(cache.fullySyncedAccounts)
         items = Dictionary(cache.items.map { ($0.itemId, $0) }, uniquingKeysWith: { _, latest in latest })
+        loaded = true
+        localReadFailure = nil
         // 不恢复 lastRefreshAt：启动后第一轮就该去刷新，而不是等 30 秒节流
+        } catch {
+            localReadFailure = error is DecodingError ? .cacheUnreadable : ScanFailure.classify(error)
+            if let localReadFailure { ScanContext.current?.recordFailure(localReadFailure) }
+            // Keep the original mirror and allow a later explicit retry to read it again.
+        }
     }
 
     private func persist(updatedAt: Date) {
+        // A failed decode is not an empty history. Never overwrite that mirror with new partial data.
+        guard localReadFailure == nil else { return }
         let file = CacheFile(
             version: Self.cacheVersion,
             updatedAt: updatedAt,
@@ -313,10 +398,24 @@ public actor DoubaoWorkStore {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(file) else { return }
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
+        do {
+        try ScanContext.checkCancellation()
+        let data = try encoder.encode(file)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
-        try? data.write(to: fileURL, options: .atomic)
+        try ScanContext.checkCancellation()
+        try data.write(to: fileURL, options: .atomic)
+        localSaveFailure = nil
+        } catch {
+            // A stop belongs to this task, not to the persisted mirror. Do not poison the next
+            // local read with a cached cancellation or prevent the user's immediate retry.
+            if ScanFailure.classify(error) == .cancelled {
+                lastRefreshAt = nil
+                return
+            }
+            localSaveFailure = .saveFailed
+            if let localSaveFailure { ScanContext.current?.recordFailure(localSaveFailure) }
+        }
     }
 }
 

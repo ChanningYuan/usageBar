@@ -15,7 +15,7 @@ public struct ClaudeCodeProvider: UsageProvider {
     public init() {}
 
     public func fetchDailyRecords() async throws -> [FileDailyRecord] {
-        await ClaudeJsonlScanner.shared.scan()
+        try await ClaudeJsonlScanner.shared.scan()
     }
 }
 
@@ -31,32 +31,33 @@ public actor ClaudeJsonlScanner {
 
     public init() {}
 
-    public func scan() async -> [FileDailyRecord] {
+    public func scan() async throws -> [FileDailyRecord] {
+        try ScanContext.checkCancellation()
         if let t = lastScanAt, Date().timeIntervalSince(t) < cacheTTL {
             return lastResult
         }
-        let records = await actuallyScan()
+        let records = try await actuallyScan()
         lastScanAt = Date()
         lastResult = records
         return records
     }
 
-    private func actuallyScan() async -> [FileDailyRecord] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+    private func actuallyScan() async throws -> [FileDailyRecord] {
+        try ScanContext.checkCancellation()
+        let home = UsageRuntime.sourceHomeDirectory
         let projectsDir = home.appendingPathComponent(".claude/projects")
-        guard FileManager.default.fileExists(atPath: projectsDir.path) else { return [] }
-
         // 含 subagents/（Task 子代理 + ultracode workflow agent 的 transcript）。
         // 它们的 usage 完全独立于父对话、message.id 不跨文件重复（实测 0 重叠），
         // 漏收即漏算 workflow/子代理用量。文件级 dedup 已够，无需跨文件去重。
-        let jsonlFiles = JSONLReader.findFiles(under: projectsDir) { url in
+        let jsonlFiles = try JSONLReader.findFiles(under: projectsDir) { url in
             url.pathExtension == "jsonl"
         }
 
         var allRecords: [FileDailyRecord] = []
         for url in jsonlFiles {
+            try ScanContext.checkCancellation()
             let path = url.path
-            guard let meta = FileMetadata.read(at: path) else { continue }
+            let meta = try ScanFileSnapshot.capture(at: url)
 
             // 命中缓存还要自检「主列表合计 = 明细合计」：旧版本两套解析各算各的，不等就按新口径重算一次（v0.3.41）。
             if let entry = await FileMtimeCache.shared.lookup(filePath: path, mtime: meta.mtime, size: meta.size),
@@ -70,12 +71,17 @@ public actor ClaudeJsonlScanner {
             // 详情页从此读账本，源日志被清理或读不到也能展开（issue #8 根治）。
             // v0.3.41：主列表的数**直接由明细汇总**，不再另跑一套解析——两套各算各的，
             // 缓存写入拆分与总数矛盾时主列表与详情对不上（2026-09-17 实测 5 个文件差 1,041,409）。
-            let details = ClaudeDetailScanner.detailRecords(
+            let details = try ClaudeDetailScanner.detailRecords(
                 url: url, providerId: "claude-code", attachSource: true)
             let records = ClaudeDetailScanner.dailyRecords(from: details, provider: "claude-code")
+            try meta.verifyUnchanged(at: url)
+            try ScanContext.checkCancellation()
             let entry = FileCacheEntry(filePath: path, mtime: meta.mtime, size: meta.size,
                                        records: records, details: details)
-            await FileMtimeCache.shared.store(entry)
+            guard await FileMtimeCache.shared.store(entry) else {
+                try ScanContext.checkCancellation()
+                throw ScanFailure.readFailed
+            }
             allRecords.append(contentsOf: records)
         }
 

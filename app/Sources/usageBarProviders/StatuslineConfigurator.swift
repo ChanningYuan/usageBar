@@ -1,4 +1,5 @@
 import Foundation
+import usageBarCore
 
 /// 把「导出额度」一行注入 Claude 的 statusline 脚本（v0.3.24 · statusline 数据源的配置动作）。
 ///
@@ -12,7 +13,7 @@ public enum StatuslineConfigurator {
     private static let endMark = "# <<< usageBar quota export <<<"
 
     private static var claudeDir: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        UsageRuntime.configurationHomeDirectory.appendingPathComponent(".claude")
     }
     private static var settingsFile: URL { claudeDir.appendingPathComponent("settings.json") }
     private static var defaultScript: URL { claudeDir.appendingPathComponent("statusline.sh") }
@@ -82,7 +83,7 @@ public enum StatuslineConfigurator {
         }
         path = path.trimmingCharacters(in: .whitespaces)
         if path.hasPrefix("~") {
-            path = FileManager.default.homeDirectoryForCurrentUser.path + String(path.dropFirst(1))
+            path = UsageRuntime.sourceHomeDirectory.path + String(path.dropFirst(1))
         }
         // 去掉可能的引号
         path = path.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))

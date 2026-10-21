@@ -265,7 +265,7 @@ struct ProviderDetailSpec {
 }
 
 enum ProviderDetailRegistry {
-    private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
+    private static var home: URL { UsageRuntime.sourceHomeDirectory }
 
     /// Claude Code：`~/.claude/projects/**/*.jsonl`（含 subagents/）
     private static var claudeSource: ClaudeTranscriptSource {

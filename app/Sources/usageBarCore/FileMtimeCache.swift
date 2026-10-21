@@ -1,5 +1,17 @@
 import Foundation
 
+public enum LedgerPersistenceResult: Sendable, Equatable {
+    case memoryOnly, missing, loaded(Int), saved(Int), unchanged, deferred
+    case blocked(ScanFailure), failed(ScanFailure)
+
+    public var failure: ScanFailure? {
+        switch self {
+        case .blocked(let value), .failed(let value): return value
+        default: return nil
+        }
+    }
+}
+
 /// 全局 mtime 增量缓存。
 ///
 /// - 内存：所有 Provider 共享一份 `[String: FileCacheEntry]` 索引（key = filePath）
@@ -12,28 +24,70 @@ import Foundation
 /// else { /* 重新解析文件后调 store(...) */ }
 /// ```
 public actor FileMtimeCache {
-    public static let shared = FileMtimeCache()
+    public static let shared = FileMtimeCache(persistenceURL: diskPath, automaticallySaves: true)
 
     private var entries: [String: FileCacheEntry] = [:]
     private var loadedFromDisk = false
+    private let persistenceURL: URL?
+    private let automaticallySaves: Bool
+    private var writeBlockedBy: ScanFailure?
+    private var dirty = false
+    private var pendingSave: Task<Void, Never>?
+    public private(set) var loadResult: LedgerPersistenceResult = .memoryOnly
+    public private(set) var saveResult: LedgerPersistenceResult = .memoryOnly
 
-    public init() {}
+    /// Standalone instances are memory-only unless a destination is explicitly supplied.
+    /// Tests can therefore never write the user's real ledger by constructing FileMtimeCache().
+    public init(persistenceURL: URL? = nil, automaticallySaves: Bool = false) {
+        self.persistenceURL = persistenceURL
+        self.automaticallySaves = automaticallySaves
+    }
 
     /// 查缓存。mtime 和 size 都对得上才返回，否则返回 nil（让调用方重新解析）。
-    /// 容差 1 秒（文件系统 mtime + JSON ISO 8601 序列化可能丢亚秒精度）。
+    /// 精确比较修改时间；可选精度字段兼容旧ISO日期，不再把同秒同长度变更误认为命中。
     /// size 必须完全相等（文件内容有变化时 size 一般也变）。
     public func lookup(filePath: String, mtime: Date, size: Int) -> FileCacheEntry? {
         guard let entry = entries[filePath] else { return nil }
-        guard abs(entry.mtime.timeIntervalSinceReferenceDate - mtime.timeIntervalSinceReferenceDate) < 1.0 else {
+        guard (entry.preciseModificationTime ?? entry.mtime.timeIntervalSince1970) == mtime.timeIntervalSince1970 else {
             return nil
         }
         guard entry.size == size else { return nil }
+        ScanContext.current?.cacheHit()
         return entry
     }
 
     /// 缓存未命中时，调用方解析完文件后塞回来
-    public func store(_ entry: FileCacheEntry) {
-        entries[entry.filePath] = entry
+    @discardableResult
+    public func store(_ entry: FileCacheEntry) -> Bool {
+        storeBatch([entry])
+    }
+
+    /// Commit related totals/details and key replacements together, with no suspension point.
+    /// Cancellation rejects new partial work, but never prevents saving entries committed earlier.
+    @discardableResult
+    public func storeBatch(_ newEntries: [FileCacheEntry], removing paths: [String] = []) -> Bool {
+        guard mayMutateForCurrentScan else { return false }
+        if persistenceURL != nil && !loadedFromDisk { loadFromDisk() }
+        var changed = false
+        for path in paths where entries[path] != nil {
+            entries.removeValue(forKey: path)
+            changed = true
+        }
+        for entry in newEntries where entries[entry.filePath] != entry {
+            entries[entry.filePath] = entry
+            changed = true
+        }
+        if changed { didMutate() }
+        return true
+    }
+
+    private var mayMutateForCurrentScan: Bool {
+        !Task.isCancelled && (ScanContext.current?.canCommitCurrentRead ?? true)
+    }
+
+    private func didMutate() {
+        dirty = true
+        scheduleSave()
     }
 
     /// 取所有缓存条目（聚合 StatRecord 时用）
@@ -44,7 +98,8 @@ public actor FileMtimeCache {
     /// 按 key 精确删一条。给 Codex 用：同一个 rollout 文件在「fork（key#fork）」与「非 fork（key）」两种身份间
     /// 切换时（父会话出现 / 消失），写新身份的条目前先删掉旧身份那条，避免同一文件在账本里算两遍（v0.3.40）。
     public func removeEntry(forPath filePath: String) {
-        entries.removeValue(forKey: filePath)
+        guard mayMutateForCurrentScan else { return }
+        if entries.removeValue(forKey: filePath) != nil { didMutate() }
     }
 
     /// 按 key 精确取一条（不校验 mtime/size）。给 provider 读自己写进账本的**标记类合成条目**用
@@ -72,7 +127,10 @@ public actor FileMtimeCache {
     /// 并非历史账本。是否清理孤儿条目取决于「缓存是否要当持久账本」这个尚未拍板的设计决策
     /// (见 README「持久账本」TODO)。在拍板前不接入此方法,保持现状(零调用)。
     public func purgeStale(existingPaths: Set<String>) {
+        guard mayMutateForCurrentScan else { return }
+        let before = entries.count
         entries = entries.filter { existingPaths.contains($0.key) }
+        if entries.count != before { didMutate() }
     }
 
     /// **定向删除**账本条目，返回删掉的条数。
@@ -85,8 +143,10 @@ public actor FileMtimeCache {
     /// 不要拿它做「清理孤儿条目」——那正是 `purgeStale` 刻意零调用的原因（见上）。
     @discardableResult
     public func remove(where shouldRemove: (FileCacheEntry) -> Bool) -> Int {
+        guard mayMutateForCurrentScan else { return 0 }
         let before = entries.count
         entries = entries.filter { !shouldRemove($0.value) }
+        if entries.count != before { didMutate() }
         return before - entries.count
     }
 
@@ -99,8 +159,7 @@ public actor FileMtimeCache {
     /// 磁盘 cache 文件路径
     public static var diskPath: URL {
         let fm = FileManager.default
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("usageBar", isDirectory: true)
+        let dir = UsageRuntime.stateDirectory
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -108,52 +167,103 @@ public actor FileMtimeCache {
     }
 
     /// 启动时从磁盘读 cache（只能调一次，第二次起跳过）
-    public func loadFromDisk() {
-        guard !loadedFromDisk else { return }
+    @discardableResult
+    public func loadFromDisk() -> LedgerPersistenceResult {
+        guard !loadedFromDisk else { return loadResult }
         loadedFromDisk = true
-
-        let url = Self.diskPath
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return
-        }
+        guard let url = persistenceURL else { return .memoryOnly }
         do {
             let data = try Data(contentsOf: url)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
+            // Inspect the version before decoding entries: future/old formats must not be
+            // mistaken for an empty ledger, and the original bytes must remain untouched.
+            struct Header: Decodable { let schemaVersion: Int }
+            let header = try decoder.decode(Header.self, from: data)
+            guard header.schemaVersion == PersistedCache.currentSchemaVersion else {
+                writeBlockedBy = .cacheIncompatible
+                loadResult = .blocked(.cacheIncompatible)
+                return loadResult
+            }
             let persisted = try decoder.decode(PersistedCache.self, from: data)
             guard persisted.schemaVersion == PersistedCache.currentSchemaVersion else {
-                // schema 不兼容，丢弃旧 cache
-                return
+                writeBlockedBy = .cacheIncompatible
+                loadResult = .blocked(.cacheIncompatible)
+                return loadResult
             }
             for entry in persisted.entries {
                 entries[entry.filePath] = entry
             }
+            loadResult = .loaded(persisted.entries.count)
         } catch {
-            // cache 损坏，忽略
+            let category = ScanFailure.classify(error)
+            if category == .sourceMissing {
+                loadResult = .missing
+            } else {
+                let failure: ScanFailure = category == .permissionDenied ? .permissionDenied : .cacheUnreadable
+                writeBlockedBy = failure
+                loadResult = .blocked(failure)
+            }
+        }
+        return loadResult
+    }
+
+    private var lastSaveAttemptAt: Date?
+
+    /// Triggered by complete-entry commits, not by another provider happening to finish.
+    /// The interval is a write throttle, not a promise about the amount of recoverable work.
+    @discardableResult
+    public func saveToDiskThrottled(minInterval: TimeInterval = 5) -> LedgerPersistenceResult {
+        if let last = lastSaveAttemptAt, Date().timeIntervalSince(last) < minInterval {
+            scheduleSave()
+            return .deferred
+        }
+        return saveToDisk()
+    }
+
+    private func scheduleSave() {
+        guard automaticallySaves, persistenceURL != nil, pendingSave == nil,
+              dirty, writeBlockedBy == nil else { return }
+        let delay = max(0, 5 - Date().timeIntervalSince(lastSaveAttemptAt ?? .distantPast))
+        // Detached work does not inherit a cancelled reader's task or diagnostics context.
+        // Encoding occurs on this actor's executor, never on the main/UI actor.
+        pendingSave = Task.detached(priority: .utility) { [weak self] in
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard !Task.isCancelled else { return }
+            await self?.performScheduledSave()
         }
     }
 
-    private var lastSaveAt: Date?
-
-    /// 扫描期间的周期性落盘（0709 §9）：带节流,避免大缓存在 13 个 provider 连续完成时被反复全量编码。
-    /// 崩溃/强退最多丢 `minInterval` 秒内的解析成果,而不是整个首扫白干。
-    public func saveToDiskThrottled(minInterval: TimeInterval = 5) {
-        if let last = lastSaveAt, Date().timeIntervalSince(last) < minInterval { return }
+    private func performScheduledSave() {
+        pendingSave = nil
         saveToDisk()
     }
 
-    /// 退出时把内存 cache 写到磁盘
-    public func saveToDisk() {
-        lastSaveAt = Date()
+    /// Explicitly flush confirmed entries at the end of a scan or before termination.
+    /// This intentionally works after cancellation: it never adds the incomplete current file.
+    @discardableResult
+    public func saveToDisk() -> LedgerPersistenceResult {
+        pendingSave?.cancel()
+        pendingSave = nil
+        guard let url = persistenceURL else { saveResult = .memoryOnly; return saveResult }
+        if !loadedFromDisk { loadFromDisk() }
+        if let failure = writeBlockedBy { saveResult = .blocked(failure); return saveResult }
+        guard dirty else { saveResult = .unchanged; return saveResult }
+        lastSaveAttemptAt = Date()
         let snapshot = PersistedCache(entries: Array(entries.values))
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(snapshot)
-            try data.write(to: Self.diskPath, options: .atomic)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            dirty = false
+            saveResult = .saved(snapshot.entries.count)
         } catch {
-            // 写失败也忍了，下次启动重新算一遍而已
+            saveResult = .failed(.saveFailed)
+            ScanContext.current?.recordWarning(.saveFailed)
         }
+        return saveResult
     }
 }

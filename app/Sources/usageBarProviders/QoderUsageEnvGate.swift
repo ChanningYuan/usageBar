@@ -1,4 +1,5 @@
 import Foundation
+import usageBarCore
 
 /// Qoder token 用量开关（env gate）的检测 / 写入 / 撤销。
 ///
@@ -85,15 +86,15 @@ public enum QoderUsageEnvGate {
 
     // MARK: - 路径
 
-    private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
+    private static var home: URL { UsageRuntime.sourceHomeDirectory }
 
     /// 目标 shell profile：默认 `~/.zshrc`；`$SHELL` 含 bash 时用 `~/.bash_profile`。
     static var profilePath: URL {
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? ""
         if shell.contains("bash") {
-            return home.appendingPathComponent(".bash_profile")
+            return UsageRuntime.configurationHomeDirectory.appendingPathComponent(".bash_profile")
         }
-        return home.appendingPathComponent(".zshrc")
+        return UsageRuntime.configurationHomeDirectory.appendingPathComponent(".zshrc")
     }
 
     /// 展示给用户看的 profile 名（如 `~/.zshrc`）
@@ -240,6 +241,7 @@ public enum QoderUsageEnvGate {
     }
 
     private static func launchctlValue(_ envName: String) -> String? {
+        guard UsageRuntime.allowsSystemChanges else { return nil }
         let out = runProcess("/bin/launchctl", ["getenv", envName])?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return (out?.isEmpty == false) ? out : nil
@@ -257,7 +259,7 @@ public enum QoderUsageEnvGate {
         var target = currentlyEnabledInProfile()
         target.insert(envName)
         let ok = writeProfile(names: target)
-        runProcess("/bin/launchctl", ["setenv", envName, "1"])
+        if UsageRuntime.allowsSystemChanges { runProcess("/bin/launchctl", ["setenv", envName, "1"]) }
         return ok
     }
 
@@ -267,7 +269,7 @@ public enum QoderUsageEnvGate {
         var target = currentlyEnabledInProfile()
         target.remove(envName)
         let ok = writeProfile(names: target)
-        runProcess("/bin/launchctl", ["unsetenv", envName])
+        if UsageRuntime.allowsSystemChanges { runProcess("/bin/launchctl", ["unsetenv", envName]) }
         return ok
     }
 
@@ -275,7 +277,9 @@ public enum QoderUsageEnvGate {
     @discardableResult
     public static func enable() -> Bool {
         let ok = writeProfile(names: Set(envNames))
-        for envName in envNames { runProcess("/bin/launchctl", ["setenv", envName, "1"]) }
+        if UsageRuntime.allowsSystemChanges {
+            for envName in envNames { runProcess("/bin/launchctl", ["setenv", envName, "1"]) }
+        }
         return ok
     }
 
@@ -283,7 +287,9 @@ public enum QoderUsageEnvGate {
     @discardableResult
     public static func disable() -> Bool {
         let ok = writeProfile(names: [])
-        for envName in envNames { runProcess("/bin/launchctl", ["unsetenv", envName]) }
+        if UsageRuntime.allowsSystemChanges {
+            for envName in envNames { runProcess("/bin/launchctl", ["unsetenv", envName]) }
+        }
         return ok
     }
 
@@ -303,6 +309,7 @@ public enum QoderUsageEnvGate {
     /// 幂等、毫秒级；只补 profile 已启用的变量，没开开关的用户零开销。
     /// ⚠️ 会 spawn `launchctl` 进程：调用方放后台任务里跑（app 启动 + 每轮刷新顺带），别进 UI 循环。
     public static func selfHealLaunchctl() {
+        guard UsageRuntime.allowsSystemChanges else { return }
         guard let text = try? String(contentsOf: profilePath, encoding: .utf8) else { return }
         for name in enabledEnvNames(inProfileText: text) where launchctlValue(name) != "1" {
             runProcess("/bin/launchctl", ["setenv", name, "1"])
@@ -329,6 +336,9 @@ public enum QoderUsageEnvGate {
             text += managedBlock(for: names) + "\n"
         }
         do {
+            if UsageRuntime.isIsolated {
+                try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            }
             try text.write(to: path, atomically: true, encoding: .utf8)
             return true
         } catch {

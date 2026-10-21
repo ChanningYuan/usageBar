@@ -1,0 +1,208 @@
+import Foundation
+
+/// Public diagnostics contain categories and counts only, never raw errors or source paths.
+public enum ScanFailure: String, Error, Codable, Sendable, CaseIterable {
+    case cancelled, permissionDenied, sourceMissing, sourceChanged, malformedData
+    case unsupportedFormat, databaseUnavailable, networkUnavailable, notLoggedIn, readFailed
+    case saveFailed, cacheIncompatible, cacheUnreadable
+
+    public static func classify(_ error: Error) -> ScanFailure {
+        if let failure = error as? ScanFailure { return failure }
+        if error is CancellationError { return .cancelled }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain {
+            if [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(ns.code) { return .permissionDenied }
+            if [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(ns.code) { return .sourceMissing }
+        }
+        if ns.domain == NSPOSIXErrorDomain {
+            if [Int(EACCES), Int(EPERM)].contains(ns.code) { return .permissionDenied }
+            if ns.code == Int(ENOENT) { return .sourceMissing }
+        }
+        if ns.domain == NSURLErrorDomain { return .networkUnavailable }
+        return .readFailed
+    }
+}
+
+public enum ScanStage: String, Codable, Sendable {
+    case discovering, reading, parsing, networking, aggregating, saving, finished, stopping, stopped
+}
+
+public struct ScanProgress: Sendable, Equatable {
+    public let providerID: String
+    public let stage: ScanStage
+    public let elapsedSeconds: TimeInterval
+    public let totalFiles: Int
+    public let completedFiles: Int
+    public let committedUnits: Int
+    public let cacheHits: Int
+    public let bytesDiscovered: Int
+    public let bytesRead: Int
+    public let malformedLines: Int
+    public let warnings: [ScanFailure]
+    public let failure: ScanFailure?
+    public let cancellationRequested: Bool
+}
+
+/// One context per provider invocation. Its lock allows synchronous parsers and SQLite callbacks
+/// to observe cancellation without hopping to an actor or retaining private source data.
+public final class ScanContext: @unchecked Sendable {
+    @TaskLocal public static var current: ScanContext?
+
+    private let lock = NSLock()
+    private let providerID: String
+    private let startedAt = Date()
+    private let onUpdate: (@Sendable (ScanProgress) -> Void)?
+    private var stage: ScanStage = .discovering
+    private var totalFiles = 0
+    private var completedFiles = 0
+    private var committedUnits = 0
+    private var cacheHits = 0
+    private var bytesDiscovered = 0
+    private var bytesRead = 0
+    private var malformedLines = 0
+    private var warnings: [ScanFailure] = []
+    private var failure: ScanFailure?
+    private var cancellationRequested = false
+    private var currentReadFailed = false
+    private var lastUpdateAt = Date.distantPast
+
+    public init(providerID: String, onUpdate: (@Sendable (ScanProgress) -> Void)? = nil) {
+        self.providerID = providerID
+        self.onUpdate = onUpdate
+    }
+
+    public static func checkCancellation() throws {
+        if Task.isCancelled || current?.isCancellationRequested == true {
+            current?.recordFailure(.cancelled)
+            throw CancellationError()
+        }
+    }
+
+    public var isCancellationRequested: Bool {
+        lock.withLock { cancellationRequested }
+    }
+
+    /// A swallowed read error must not turn partial output into a complete cache entry.
+    public var canCommitCurrentRead: Bool {
+        lock.withLock { !cancellationRequested && !currentReadFailed }
+    }
+
+    public func cancel() {
+        mutate(force: true) { cancellationRequested = true; stage = .stopping }
+    }
+
+    public func setStage(_ value: ScanStage) {
+        mutate(force: true) { stage = value }
+    }
+
+    public func discoveredFile(byteCount: Int) {
+        mutate { totalFiles += 1; bytesDiscovered += max(0, byteCount) }
+    }
+
+    public func beginFile() {
+        mutate(force: true) { currentReadFailed = false; stage = .reading }
+    }
+
+    public func processedBytes(_ count: Int) {
+        mutate { bytesRead += max(0, count) }
+    }
+
+    public func finishedFile() {
+        mutate(force: true) { completedFiles += 1 }
+    }
+
+    /// A complete independent accounting transaction is now visible in the shared ledger.
+    public func committedUnit() {
+        mutate(force: true) { committedUnits += 1; stage = .aggregating }
+    }
+
+    public func cacheHit() {
+        mutate { cacheHits += 1 }
+    }
+
+    public func malformedLine() {
+        mutate {
+            malformedLines += 1
+            // Valid rows may still be inspected, but an incomplete file must never replace
+            // a previously confirmed ledger entry or become a resumable parse checkpoint.
+            currentReadFailed = true
+            if !warnings.contains(.malformedData) { warnings.append(.malformedData) }
+        }
+    }
+
+    public func recordWarning(_ value: ScanFailure) {
+        mutate(force: true) { if !warnings.contains(value) { warnings.append(value) } }
+    }
+
+    public func recordFailure(_ value: ScanFailure) {
+        mutate(force: true) {
+            currentReadFailed = true
+            if failure == nil || value == .cancelled { failure = value }
+            if value == .cancelled { cancellationRequested = true }
+        }
+    }
+
+    /// A caller has discarded an entire independent transaction, not accepted partial rows.
+    /// This permits unrelated transactions to continue while preserving a visible warning.
+    /// Cancellation is never recoverable and remains latched for the rest of the invocation.
+    public func discardFailedUnit(asWarning value: ScanFailure) {
+        mutate(force: true) {
+            guard !cancellationRequested, value != .cancelled else { return }
+            if !warnings.contains(value) { warnings.append(value) }
+            currentReadFailed = false
+            failure = nil
+        }
+    }
+
+    public func snapshot() -> ScanProgress {
+        lock.withLock { snapshotLocked() }
+    }
+
+    private func snapshotLocked() -> ScanProgress {
+        ScanProgress(providerID: providerID, stage: stage, elapsedSeconds: Date().timeIntervalSince(startedAt),
+                     totalFiles: totalFiles, completedFiles: completedFiles, committedUnits: committedUnits, cacheHits: cacheHits,
+                     bytesDiscovered: bytesDiscovered, bytesRead: bytesRead, malformedLines: malformedLines,
+                     warnings: warnings, failure: failure, cancellationRequested: cancellationRequested)
+    }
+
+    private func mutate(force: Bool = false, _ body: () -> Void) {
+        let value: ScanProgress? = lock.withLock {
+            body()
+            guard force || Date().timeIntervalSince(lastUpdateAt) >= 0.1 else { return nil }
+            lastUpdateAt = Date()
+            return snapshotLocked()
+        }
+        if let value { onUpdate?(value) }
+    }
+}
+
+/// A file snapshot deliberately does not retain the path. Only complete, unchanged input can
+/// be recorded under this metadata; growing or replaced files remain eligible for another read.
+public struct ScanFileSnapshot: Codable, Sendable, Equatable {
+    public let mtime: Date
+    public let size: Int
+    private let fileNumber: UInt64?
+
+    public static func capture(at url: URL) throws -> ScanFileSnapshot {
+        try ScanContext.checkCancellation()
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard let mtime = attributes[.modificationDate] as? Date,
+                  let size = attributes[.size] as? NSNumber else { throw ScanFailure.readFailed }
+            return ScanFileSnapshot(mtime: mtime, size: size.intValue,
+                                    fileNumber: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value)
+        } catch {
+            let failure = ScanFailure.classify(error)
+            ScanContext.current?.recordFailure(failure)
+            throw failure
+        }
+    }
+
+    public func verifyUnchanged(at url: URL) throws {
+        let after = try Self.capture(at: url)
+        guard self == after else {
+            ScanContext.current?.recordFailure(.sourceChanged)
+            throw ScanFailure.sourceChanged
+        }
+    }
+}
