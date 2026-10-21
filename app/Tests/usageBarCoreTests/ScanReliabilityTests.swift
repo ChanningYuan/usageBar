@@ -136,6 +136,20 @@ final class ScanReliabilityTests: XCTestCase {
             version: 1, as: [Int].self), [2])
     }
 
+    /// 「无响应」按没有进展算：读一行、换阶段、长查询的心跳都算还在动
+    func testProgressAndTouchResetTheStallClock() throws {
+        let url = try temporaryDirectory().appendingPathComponent("sample.jsonl")
+        try "{\"n\":1}\n".write(to: url, atomically: true, encoding: .utf8)
+        let context = ScanContext(providerID: "test")
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertGreaterThanOrEqual(context.secondsSinceProgress, 0.05)
+        try ScanContext.$current.withValue(context) { try JSONLReader.forEachLine(at: url) { _ in } }
+        XCTAssertLessThan(context.secondsSinceProgress, 0.05)
+        Thread.sleep(forTimeInterval: 0.05)
+        context.touch()
+        XCTAssertLessThan(context.secondsSinceProgress, 0.05)
+    }
+
     func testCancellationStopsTheActualLineLoop() throws {
         let url = try temporaryDirectory().appendingPathComponent("sample.jsonl")
         try String(repeating: "{\"n\":1}\n", count: 1_000).write(to: url, atomically: true, encoding: .utf8)

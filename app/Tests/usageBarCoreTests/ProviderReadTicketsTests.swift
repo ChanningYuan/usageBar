@@ -23,6 +23,25 @@ final class ProviderReadTicketsTests: XCTestCase {
         XCTAssertEqual(tickets.activeIDs, ["codex", "workbuddy"])
     }
 
+    /// spec A4：卡住的读取（比如等一个没人点的钥匙串授权框）判「无响应」后，不再挡整体刷新，
+    /// 但同一个工具不会再起一份；卡住期间要求的重读，排到它真正结束之后
+    func testStalledReadStopsBlockingOthersButKeepsItsOwnSlot() throws {
+        var tickets = ProviderReadTickets()
+        let stuck = try XCTUnwrap(tickets.begin("doubao-work"))
+        _ = try XCTUnwrap(tickets.begin("codex"))
+        tickets.markStalled("doubao-work")
+        XCTAssertEqual(tickets.busyIDs, ["codex"], "A stalled read no longer counts as reading")
+        XCTAssertTrue(tickets.isStalled("doubao-work"))
+        XCTAssertNil(tickets.begin("doubao-work"), "The same tool is not started twice while it is stuck")
+        XCTAssertTrue(tickets.retryAfterStop("doubao-work", forceAccountRead: false, trigger: .retry))
+        XCTAssertNil(tickets.takeRetryAfterFinish("doubao-work"), "Still stuck: nothing to retry yet")
+
+        XCTAssertTrue(tickets.finish("doubao-work", ticket: stuck))
+        XCTAssertFalse(tickets.isStalled("doubao-work"))
+        XCTAssertEqual(tickets.takeRetryAfterFinish("doubao-work")?.trigger, .retry)
+        XCTAssertNotNil(tickets.begin("doubao-work"))
+    }
+
     func testStaleCompletionCannotReleaseNewerRead() throws {
         var tickets = ProviderReadTickets()
         let old = try XCTUnwrap(tickets.begin("cursor"))

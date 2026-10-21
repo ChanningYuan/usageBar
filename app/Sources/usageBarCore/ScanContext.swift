@@ -5,6 +5,8 @@ public enum ScanFailure: String, Error, Codable, Sendable, CaseIterable {
     case cancelled, permissionDenied, sourceMissing, sourceChanged, malformedData
     case unsupportedFormat, databaseUnavailable, networkUnavailable, notLoggedIn, readFailed
     case saveFailed, cacheIncompatible, cacheUnreadable
+    /// 读取超过 `ScanContext.stallLimit` 没有任何进展（常见：在等系统授权框），已停止等待（0.3.49）
+    case timedOut
 
     public static func classify(_ error: Error) -> ScanFailure {
         if let failure = error as? ScanFailure { return failure }
@@ -65,6 +67,21 @@ public final class ScanContext: @unchecked Sendable {
     private var cancellationRequested = false
     private var currentReadFailed = false
     private var lastUpdateAt = Date.distantPast
+    private var lastProgressAt = Date()
+
+    /// 一个工具的读取多久没有任何进展就算「无响应」（0.3.49，spec A4）。按「没进展」算、不按总时长：
+    /// 首次读取几个 GB 的日志可以很久，但一直在动；卡住的读取（比如等一个没人点的钥匙串授权框）一点不动。
+    public static let stallLimit: TimeInterval = 120
+
+    /// 距最近一次进展（阶段变化、读过的字节、完成的文件、命中缓存……）过了多久
+    public var secondsSinceProgress: TimeInterval {
+        lock.withLock { Date().timeIntervalSince(lastProgressAt) }
+    }
+
+    /// 只记「还在动」，不触发界面刷新：给不报字节数的长操作用（如 SQLite 查询）
+    public func touch() {
+        lock.withLock { lastProgressAt = Date() }
+    }
 
     public init(providerID: String, onUpdate: (@Sendable (ScanProgress) -> Void)? = nil) {
         self.providerID = providerID
@@ -177,6 +194,7 @@ public final class ScanContext: @unchecked Sendable {
     private func mutate(force: Bool = false, _ body: () -> Void) {
         let value: ScanProgress? = lock.withLock {
             body()
+            lastProgressAt = Date()
             guard force || Date().timeIntervalSince(lastUpdateAt) >= 0.1 else { return nil }
             lastUpdateAt = Date()
             return snapshotLocked()

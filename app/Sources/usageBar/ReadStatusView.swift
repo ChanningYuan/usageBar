@@ -268,6 +268,7 @@ enum ReadStatusText {
         case .cacheUnreadable: return "历史文件无法读取，已阻止覆盖原文件；请复制诊断反馈。"
         case .cancelled: return "本次读取已停止，已完成的成果和历史仍保留。"
         case .readFailed: return "本次读取失败，历史仍保留。请重试或查看诊断。"
+        case .timedOut: return "读取超过 2 分钟没有进展，已停止等待，历史仍保留。常见原因是在等系统授权框；处理完后，下次刷新会重新读取。"
         }
     }
     static func explanation(_ state: ProviderReadState) -> String {

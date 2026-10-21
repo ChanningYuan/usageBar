@@ -41,7 +41,13 @@ enum UsageSQLite {
 
     private final class ProgressState {
         let context = ScanContext.current
+        private var calls = 0
         var cancelled: Bool { Task.isCancelled || context?.isCancellationRequested == true }
+        /// 长查询也算「还在动」（见 `ScanContext.stallLimit`），每 100 次回调记一次，别给每一步都加锁
+        func tick() {
+            calls += 1
+            if calls % 100 == 0 { context?.touch() }
+        }
     }
 
     static func read<T>(path: String, _ body: (OpaquePointer) throws -> T) throws -> T {
@@ -57,7 +63,9 @@ enum UsageSQLite {
         }
         sqlite3_progress_handler(database, 1_000, { opaque in
             guard let opaque else { return 0 }
-            return Unmanaged<ProgressState>.fromOpaque(opaque).takeUnretainedValue().cancelled ? 1 : 0
+            let state = Unmanaged<ProgressState>.fromOpaque(opaque).takeUnretainedValue()
+            state.tick()
+            return state.cancelled ? 1 : 0
         }, pointer)
         try execute("BEGIN", database: database)
         do {

@@ -22,6 +22,9 @@ final class UsageViewModel: ObservableObject {
     @Published private(set) var firstResultShown = UsageRuntime.defaults.bool(forKey: FirstRunMilestones.firstResultKey)
     private var providerTasks: [String: Task<ReadResult, Never>] = [:]
     private var scanContexts: [String: ScanContext] = [:]
+    /// 判定「无响应」的看门狗，每个正在读的工具一个（见 `ScanContext.stallLimit`、`ProviderReadTickets.markStalled`）。
+    /// 以前一个工具卡在没人点的钥匙串框上，之后所有自动刷新都被当成重复请求跳过。
+    private var stallWatchdogs: [String: Task<Void, Never>] = [:]
     private var loadedHistory = false
     private var historyLoadTask: Task<LedgerPersistenceResult, Never>?
     private var readTickets = ProviderReadTickets()
@@ -43,6 +46,38 @@ final class UsageViewModel: ObservableObject {
         var confirmedRemoteResult = false
         var accountRevision: QuotaReadGenerations.Token?
     }
+
+    /// 一轮刷新等一个工具：读取结束、或判「无响应」（给 nil），先到先算（spec A4）。卡住的那一步可能很久不回来，
+    /// 不能让这一轮的收尾（首次读取完成、自动隐藏没用过的工具、刷新额度……）一直挂着等它。
+    private final class ReadWait: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<ReadResult?, Never>?
+        private var done = false
+        private var value: ReadResult?
+
+        func wait() async -> ReadResult? {
+            await withCheckedContinuation { continuation in
+                let ready: (ReadResult?)? = lock.withLock {
+                    if done { return .some(value) }
+                    self.continuation = continuation
+                    return nil
+                }
+                if let ready { continuation.resume(returning: ready) }
+            }
+        }
+
+        func resume(_ result: ReadResult?) {
+            let waiting: CheckedContinuation<ReadResult?, Never>? = lock.withLock {
+                guard !done else { return nil }
+                done = true
+                value = result
+                defer { continuation = nil }
+                return continuation
+            }
+            waiting?.resume(returning: result)
+        }
+    }
+    private var readWaits: [String: ReadWait] = [:]
 
     var orderedReadStates: [ProviderReadState] {
         ProviderRegistry.all.compactMap { readStates[$0.id] }
@@ -224,7 +259,7 @@ final class UsageViewModel: ObservableObject {
                  trigger: ReadTrigger = .manual) async {
         // A whole-app trigger merges while busy; an idle individual source may retry
         // without waiting for an unrelated slow source. Ownership lasts through network work.
-        if providerID == nil, !readTickets.activeIDs.isEmpty { mergedRefreshes += 1; return }
+        if providerID == nil, !readTickets.busyIDs.isEmpty { mergedRefreshes += 1; return }
         let requested = ProviderRegistry.all.filter { providerID == nil || $0.id == providerID }
         var runs: [(any UsageProvider, ProviderReadTickets.Ticket)] = []
         for provider in requested {
@@ -289,7 +324,7 @@ final class UsageViewModel: ObservableObject {
             readStates[provider.id] = ProviderReadState(id: provider.id, outcome: stopping ? .stopping : .reading, hasHistory: hasHistory)
             readStates[provider.id]?.hasQuotaResult = confirmedQuotaProviders.contains(provider.id)
         }
-        await withTaskGroup(of: (ReadResult, ProviderReadTickets.Ticket).self) { group in
+        await withTaskGroup(of: (ReadResult?, ProviderReadTickets.Ticket, String).self) { group in
             for (p, ticket) in runs {
                 let shouldRefreshCursor = p.id == "cursor" && UsageRuntime.allowsNetwork
                     && RateLimitSettings.shared.isEnabled("cursor")
@@ -371,12 +406,39 @@ final class UsageViewModel: ObservableObject {
                     }
                 }
                 providerTasks[p.id] = task
-                group.addTask { (await task.value, ticket) }
+                let wait = ReadWait()
+                readWaits[p.id] = wait
+                Task { [weak self] in
+                    let result = await task.value
+                    wait.resume(result)
+                    // 判过「无响应」的读取：这一轮的收尾已经不等它了，它真正结束时在这里交还读取权
+                    self?.releaseStalledRead(p.id, ticket: ticket)
+                }
+                stallWatchdogs[p.id] = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(5))
+                        guard !Task.isCancelled, let self else { return }
+                        guard self.readTickets.isCurrent(p.id, ticket: ticket),
+                              self.readStates[p.id]?.isRunning == true else { return }
+                        if context.secondsSinceProgress >= ScanContext.stallLimit {
+                            self.markStalled(p.id, round: round)
+                            return
+                        }
+                    }
+                }
+                group.addTask { (await wait.wait(), ticket, p.id) }
             }
-            for await (result, ticket) in group {
-                guard readTickets.isCurrent(result.id, ticket: ticket) else { continue }
+            for await (outcome, ticket, id) in group {
+                guard readTickets.isCurrent(id, ticket: ticket) else { continue }
+                stallWatchdogs.removeValue(forKey: id)?.cancel()
+                readWaits[id] = nil
                 await commitAggregation(providerIds: providerIds, log: log)
-                await completeRead(result, round: round)
+                // 判「无响应」：这一轮不再等它，读取权仍由它占着（见 `releaseStalledRead`）
+                guard let result = outcome else { updateReadActivity(); continue }
+                // 判过「无响应」后才结束的读取：结果作废（已被叫停、也写不进账本），界面保持「无响应」
+                if !readTickets.isStalled(result.id) {
+                    await completeRead(result, round: round)
+                }
                 // 周期性缓存落盘（0709 §9）：只有正常退出才存的话，首扫 20 分钟中途强退 = 全部白扫。
                 // 节流 + 后台 fire-and-forget，不拖慢渐进上屏。
                 let saved = await FileMtimeCache.shared.saveToDiskThrottled()
@@ -397,7 +459,7 @@ final class UsageViewModel: ObservableObject {
             }
         }
 
-        guard readTickets.activeIDs.isEmpty else { return }
+        guard readTickets.busyIDs.isEmpty else { return }
         scanProgress = nil
         isFirstScan = false
 
@@ -438,9 +500,39 @@ final class UsageViewModel: ObservableObject {
     }
 
     private func updateReadActivity() {
-        isRefreshing = !readTickets.activeIDs.isEmpty
-        scanProgress = isRefreshing
-            ? (readStates.count - readTickets.activeIDs.count, readStates.count) : nil
+        let busy = readTickets.busyIDs
+        isRefreshing = !busy.isEmpty
+        scanProgress = isRefreshing ? (readStates.count - busy.count, readStates.count) : nil
+    }
+
+    /// 读取超过 `ScanContext.stallLimit` 没有进展：叫停它、界面给「无响应」，不再让它挡别的刷新（spec A4）。
+    /// 读取权仍由它占着，直到卡住的那一步真正结束（见 `ProviderReadTickets.markStalled`）。
+    private func markStalled(_ id: String, round: Int) {
+        guard readStates[id]?.isRunning == true else { return }
+        readTickets.markStalled(id)
+        readWaits.removeValue(forKey: id)?.resume(nil)
+        stallWatchdogs.removeValue(forKey: id)
+        scanContexts[id]?.cancel()
+        providerTasks[id]?.cancel()
+        readStates[id]?.failure = .timedOut
+        readStates[id]?.outcome = .failed
+        readStates[id]?.finishedAt = Date()
+        if let progress = scanContexts[id]?.snapshot() { readStates[id]?.progress = progress }
+        readLifecycle.record(.providerFinished, round: round, provider: id,
+                             outcome: .failed, failure: .timedOut)
+        updateReadActivity()
+    }
+
+    /// 判过「无响应」的读取真正结束了（比如授权框终于被点了）：交还读取权；卡住期间有人要求重读，现在读
+    private func releaseStalledRead(_ id: String, ticket: ProviderReadTickets.Ticket) {
+        guard readTickets.isCurrent(id, ticket: ticket), readTickets.isStalled(id) else { return }
+        providerTasks[id] = nil
+        scanContexts[id] = nil
+        readTickets.finish(id, ticket: ticket)
+        updateReadActivity()
+        if let retry = readTickets.takeRetryAfterFinish(id) {
+            Task { await self.refresh(providerID: id, forceAccountRead: retry.forceAccountRead, trigger: retry.trigger) }
+        }
     }
 
     private func publishLocalResult(id: String, ticket: ProviderReadTickets.Ticket, completedLocalRead: Bool = false,
