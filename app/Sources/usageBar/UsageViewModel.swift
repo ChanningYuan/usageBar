@@ -78,6 +78,10 @@ final class UsageViewModel: ObservableObject {
         }
     }
     private var readWaits: [String: ReadWait] = [:]
+    /// 渐进上屏的节流：每入账一个文件就把整份账本重新汇总上屏太频繁（0.3.48 起 Codex 一个文件一条，冷启动两百多个
+    /// 文件 = 主线程汇总两百多次），同一工具最多每秒一次。第一份结果立刻上屏；读完时 `commitAggregation` 再汇总一次，
+    /// 最后的数不会漏
+    private var lastProgressivePublish: [String: Date] = [:]
 
     var orderedReadStates: [ProviderReadState] {
         ProviderRegistry.all.compactMap { readStates[$0.id] }
@@ -340,7 +344,9 @@ final class UsageViewModel: ObservableObject {
                             self.readLifecycle.record(.detected, round: round, provider: p.id)
                         }
                         self.readStates[p.id]?.progress = progress
-                        if progress.committedUnits > committedBefore {
+                        if progress.committedUnits > committedBefore,
+                           Date().timeIntervalSince(self.lastProgressivePublish[p.id] ?? .distantPast) >= 1 {
+                            self.lastProgressivePublish[p.id] = Date()
                             await self.publishLocalResult(id: p.id, ticket: ticket)
                         }
                     }
