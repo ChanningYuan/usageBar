@@ -34,6 +34,15 @@ final class LaunchAtLoginSettings: ObservableObject {
     /// `userInitiated` = 用户在设置页点了开关。首次启动的自动登记失败不提示（用户没点过，提示会莫名其妙）
     func setEnabled(_ on: Bool, userInitiated: Bool = true) {
         errorMessage = nil
+        // 独立测试版（make-dev-app.sh 的壳、USAGEBAR_TEST_ROOT）绝不改系统登录项：一律按「被系统拦下」处理，
+        // 顺带让被拦时的临时提示在签名之前就能验收
+        guard UsageRuntime.allowsSystemChanges else {
+            if userInitiated {
+                errorMessage = on ? "系统没允许开机启动，开关已恢复成关。" : "系统没允许关闭开机启动，开关已恢复成开。"
+            }
+            refresh()
+            return
+        }
         do {
             if on { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
