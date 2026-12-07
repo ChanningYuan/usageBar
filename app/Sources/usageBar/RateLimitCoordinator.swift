@@ -42,13 +42,13 @@ enum RateLimitCoordinator {
         accountTasks[logicalID]?.cancel()
         let ids = logicalID == "qoder" ? QoderRateLimitReader.providerIds : [logicalID]
         usageViewModel?.quotaReadDisabled(ids)
-        if ["cursor", "doubao-work"].contains(logicalID) { usageViewModel?.stopReading(logicalID) }
+        if logicalID == "doubao-work" { usageViewModel?.stopReading(logicalID) }
     }
 
     /// 某逻辑开关当前的数据源是否需要读系统钥匙串（决定冷启动要不要跳过它）。
     /// - Qoder：恒需要（token 全加密）。
     /// - Claude：仅 OAuth 源需要；statusline / CLI 零钥匙串。
-    /// - 其余（Codex 走官方 CLI RPC、凭据由 CLI 自管 / Cursor·WorkBuddy 明文）都不需要。
+    /// - 其余（Codex 走官方 CLI RPC、凭据由 CLI 自管 / WorkBuddy 明文）都不需要。
     static func needsKeychain(_ logicalId: String) -> Bool {
         switch logicalId {
         case "qoder", "qwen-work", "doubao-work": return true
@@ -112,7 +112,6 @@ enum RateLimitCoordinator {
         switch logicalId {
         case "codex":       snap = await CodexRateLimitReader().read(now: now)
         case "claude-code": snap = await readClaude(source: RateLimitSettings.shared.dataSource(for: "claude-code"), now: now)
-        case "cursor":      snap = await CursorRateLimitReader().read(now: now)
         case "qoder":
             // 用户主动点「重试 / 刷新」→ 立刻解除 401 退避，别让他等到下一个退避窗口
             if force { QoderRateLimitReader.clearBackoff() }

@@ -36,9 +36,8 @@ final class ProviderReadSafetyTests: XCTestCase {
         XCTAssertThrowsError(try WorkBuddyDetailScanner.parse(url: missing))
     }
 
-    func testCursorAndQwenMissingFileThrowsInsteadOfReportingNoUsage() throws {
+    func testQwenAndQoderMissingFileThrowsInsteadOfReportingNoUsage() throws {
         let missing = try temporaryDirectory().appendingPathComponent("missing.jsonl")
-        XCTAssertThrowsError(try CursorDetailScanner.parse(mirrorPath: missing.path))
         XCTAssertThrowsError(try QwenWorkDetailScanner.parseTranscriptMeta(url: missing))
         XCTAssertThrowsError(try QoderCliSegmentSource.projectRoot(in: missing))
     }

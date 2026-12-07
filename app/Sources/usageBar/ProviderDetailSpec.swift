@@ -179,7 +179,6 @@ enum DetailScannerKind {
     /// Codex 用。
     case codexRollout(root: URL, requirePath: String?)
     case openCode
-    case cursor
     case workBuddy
     case qoderIde
     case qwenWork
@@ -329,17 +328,6 @@ enum ProviderDetailRegistry {
             accentDark: "#F59E0B", accentLight: "#B45309",
             scanner: .openCode),
 
-        // Cursor：独立格 ×4，但**无「按会话」**——本地 mirror 里没有 conversationId 字段，拆不出会话。
-        // 这是唯一一个会「整块缺席」的 provider，页面明显比别的短。详见 `CursorDetailScanner`。
-        // 强调色：品牌色是纯黑 #000000，深色主题下会**直接隐形** → 改用其官方图标的银灰。
-        // ⚠️ 银灰是浅色，选中态标签上的白字会糊 → `ProviderDetailView` 的 segmented 已按亮度自动配深色文字。
-        "cursor": ProviderDetailSpec(
-            metricRows: [[.tile(.input), .tile(.output)],
-                         [.tile(.cacheRead), .tile(.cacheCreate)]],
-            hasSources: false, hasSessions: false, hasSpeed: false,   // 本地无 token、官方记录无耗时
-            ring: .ofTotal, costUnit: .equivalentUSD,
-            accentDark: "#C7C7CC", accentLight: "#4A4A4F",
-            scanner: .cursor),
 
         // ── Qoder：不按打码模型名估价；CLI 读本地逐请求积分，IDE 暂无积分数据。
         //    强调色整体走青蓝系，与 Codex 的绿彻底拉开（Qoder CLI 的原始品牌色 #10A37F 与 Codex 完全相同）。

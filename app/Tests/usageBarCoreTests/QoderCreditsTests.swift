@@ -147,13 +147,6 @@ final class QoderCreditsTests: XCTestCase {
         XCTAssertEqual(summary?.label, "0.00 积分")
         XCTAssertEqual(summary?.hasValue, true)
         XCTAssertEqual(summary?.isPartial, false)
-        var presentation = FirstResultPresentation(providerIDs: ["qoder-cli"])
-        presentation.offer(provider: "qoder-cli", kind: .usage, round: 1, trigger: .startup)
-        XCTAssertFalse(presentation.hasPresented, "Even a real zero waits for the actual value view")
-        let evidence = try XCTUnwrap(presentation.evidence(provider: "qoder-cli", kind: .usage))
-        let visible = ResultVisibility(wasDrawn: true, windowVisible: true, windowUnoccluded: true,
-            windowMiniaturized: false, viewHidden: false, valueFullyVisible: true)
-        XCTAssertNotNil(presentation.confirm(evidence, visibility: visible))
     }
 
     func testBillingFlagsAndOriginalCreditsDoNotInventCharges() async throws {

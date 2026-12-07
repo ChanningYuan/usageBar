@@ -18,8 +18,14 @@ final class UsageViewModel: ObservableObject {
     @Published private(set) var readStates: [String: ProviderReadState] = [:]
     @Published private(set) var persistenceFailure: ScanFailure?
     @Published private(set) var mergedRefreshes = 0
-    @Published private(set) var guideDismissed = UsageRuntime.defaults.bool(forKey: FirstRunMilestones.guideDismissedKey)
-    @Published private(set) var firstResultShown = UsageRuntime.defaults.bool(forKey: FirstRunMilestones.firstResultKey)
+    /// 每个工具连续读失败的次数（断网、被叫停不算；读成功清零）。≥ `stuckThreshold` 才在那一行挂「一直读不到 去反馈」：
+    /// 只失败一次多半下一轮就好了，提示了你也做不了什么（v0.3.49，spec 3.1）
+    @Published private(set) var failureStreaks: [String: Int] = [:]
+    /// 每个工具最近一次读取的失败原因，跨轮保留（`readStates` 每轮开头会重置），读成功清掉。豆包工作「登录已失效」靠它
+    @Published private(set) var lastFailures: [String: ScanFailure] = [:]
+    /// 本机装了 / 用过的工具（每轮刷新开头判一次）。决定「读取中…」行和「一个工具都没发现」空状态
+    @Published private(set) var presentProviders: Set<String> = []
+    static let stuckThreshold = 3
     private var providerTasks: [String: Task<ReadResult, Never>] = [:]
     private var scanContexts: [String: ScanContext] = [:]
     /// 判定「无响应」的看门狗，每个正在读的工具一个（见 `ScanContext.stallLimit`、`ProviderReadTickets.markStalled`）。
@@ -32,11 +38,10 @@ final class UsageViewModel: ObservableObject {
     private var readRounds: [String: Int] = [:]
     private var detectionRecorded: Set<String> = []
     private var confirmedQuotaProviders: Set<String> = []
-    private lazy var firstResultPresentation = FirstResultPresentation(providerIDs: Set(ProviderRegistry.all.map(\.id)))
-    @Published private(set) var presentationRevision = 0
     @Published private(set) var doubaoHistoricalCredits: Double?
     @Published private(set) var qoderHistoricalCredits: CreditUsage?
     private var recordedTokenProviders: Set<String> = []
+    private var prunedCheckpoints = false
 
     private struct ReadResult: Sendable {
         let id: String
@@ -87,11 +92,34 @@ final class UsageViewModel: ObservableObject {
         ProviderRegistry.all.compactMap { readStates[$0.id] }
     }
 
-    var shouldShowWelcome: Bool { !guideDismissed && !firstResultShown }
+    /// 这个工具还没读出过任何数、正在读：弹层里先占一行「读取中…」（只在第一次读它时出现，平时刷新不改行）
+    /// 判「出过数」看账本汇总（累计有没有数），不只看 `hasHistory`：后者有的工具要等整个读完才更新，
+    /// 读到一半数字已经上屏、行里还写「读取中…」（12-07 验收实测 Claude Code）
+    func isReadingWithoutResult(_ id: String) -> Bool {
+        guard presentProviders.contains(id), let state = readStates[id], state.isRunning, !state.hasHistory else { return false }
+        return !allStats.contains { $0.provider == id && $0.time == TimeWindow.all.id && $0.token > 0 }
+    }
 
-    func dismissGuide() {
-        guideDismissed = true
-        UsageRuntime.defaults.set(true, forKey: FirstRunMilestones.guideDismissedKey)
+    /// 同一个工具连续 `stuckThreshold` 次没读成功 → 弹层那一行挂「一直读不到 去反馈」
+    func isStuck(_ id: String) -> Bool { (failureStreaks[id] ?? 0) >= Self.stuckThreshold }
+
+    /// 有过用量（任意周期）。空状态据此多一行「以前的用量，切到「累计」能看到」
+    var hasAnyUsage: Bool { allStats.contains { $0.time == TimeWindow.all.id && $0.token > 0 } }
+
+    /// 本机一个支持的工具都没发现、也没有任何历史（读完之后才判）
+    var noToolDetected: Bool { !isRefreshing && lastRefreshAt != nil && presentProviders.isEmpty && !hasAnyUsage }
+
+    /// 一次读取结束：更新连续失败次数与最近失败原因。断网、被叫停不算失败（断网时整台电脑都看得出来，提示给不出行动）
+    private func noteReadOutcome(_ id: String, failure: ScanFailure?) {
+        guard let failure else {
+            failureStreaks[id] = 0
+            lastFailures[id] = nil
+            return
+        }
+        guard failure != .cancelled else { return }
+        lastFailures[id] = failure
+        guard failure != .networkUnavailable else { return }
+        failureStreaks[id, default: 0] += 1
     }
 
     /// Called only after the coordinator has accepted the current authorization generation
@@ -107,14 +135,13 @@ final class UsageViewModel: ObservableObject {
             state.outcome = .ready
         }
         readStates[snapshot.providerId] = state
-        offerFirstResult(round: round, provider: snapshot.providerId, kind: .quota)
     }
 
     func quotaReadDisabled(_ providerIDs: [String]) {
         for id in providerIDs {
             readTickets.discardRetry(id)
-            firstResultPresentation.invalidate(provider: id, kind: .quota)
             confirmedQuotaProviders.remove(id)
+            if id == "doubao-work" { lastFailures[id] = nil; failureStreaks[id] = 0 }
             guard var state = readStates[id] else { continue }
             state.hasQuotaResult = false
             if state.outcome == .ready && !state.hasHistory {
@@ -123,7 +150,6 @@ final class UsageViewModel: ObservableObject {
             }
             readStates[id] = state
         }
-        presentationRevision += 1
     }
 
     func stopReading(_ id: String) {
@@ -135,8 +161,28 @@ final class UsageViewModel: ObservableObject {
         providerTasks[id]?.cancel()
     }
 
+    /// 「反馈问题」/「去反馈」打开的 GitHub 新建 issue 页：正文预填诊断，用户在网页上看得到、能删改，点 Create 才提交。
+    /// `focus` = 从弹层某一行点进来的那个工具，正文里多写一句（v0.3.49，spec 6.1）
+    func feedbackURL(focus: String? = nil) -> URL? {
+        #if DEBUG
+        let optimized = false
+        #else
+        let optimized = true
+        #endif
+        #if arch(arm64)
+        let architecture = "Apple silicon"
+        #else
+        let architecture = "Intel"
+        #endif
+        let body = ScanDiagnosticReport.renderIssueBody(
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development",
+            systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            architecture: architecture, optimizedBuild: optimized, states: orderedReadStates,
+            persistenceFailure: persistenceFailure, focus: focus)
+        return FeedbackLink.newIssueURL(body: body)
+    }
+
     func diagnosticReport() -> String {
-        readLifecycle.record(.diagnosticPreviewed)
         #if DEBUG
         let optimized = false
         #else
@@ -154,8 +200,6 @@ final class UsageViewModel: ObservableObject {
             mergedRefreshes: mergedRefreshes, persistenceFailure: persistenceFailure)
             + "\n\n" + readLifecycle.render()
     }
-
-    func diagnosticWasCopied() { readLifecycle.record(.diagnosticCopied) }
 
     // MARK: - drill-in 详情（懒加载，独立于主刷新快路径）
 
@@ -209,8 +253,9 @@ final class UsageViewModel: ObservableObject {
         if let failure = event.failure {
             readStates["doubao-work"]?.outcome = .failed
             readStates["doubao-work"]?.failure = failure
+            if failure != .cancelled { lastFailures["doubao-work"] = failure }
         } else if status.error == nil, status.lastSyncAt != nil {
-            offerFirstResult(provider: "doubao-work", kind: .usage)
+            if lastFailures["doubao-work"] == .notLoggedIn { lastFailures["doubao-work"] = nil }
             if readStates["doubao-work"]?.isRunning != true {
                 readStates["doubao-work"]?.outcome = .ready
                 readStates["doubao-work"]?.failure = nil
@@ -279,6 +324,10 @@ final class UsageViewModel: ObservableObject {
             readStates[provider.id]?.hasQuotaResult = confirmedQuotaProviders.contains(provider.id)
         }
         guard !runs.isEmpty else { return }
+        for (provider, _) in runs {
+            if ProviderPresence.isPresent(provider.id) { presentProviders.insert(provider.id) }
+            else { presentProviders.remove(provider.id) }
+        }
         let round = readLifecycle.begin(trigger: trigger)
         defer {
             readLifecycle.record(.finished, round: round)
@@ -330,8 +379,6 @@ final class UsageViewModel: ObservableObject {
         }
         await withTaskGroup(of: (ReadResult?, ProviderReadTickets.Ticket, String).self) { group in
             for (p, ticket) in runs {
-                let shouldRefreshCursor = p.id == "cursor" && UsageRuntime.allowsNetwork
-                    && RateLimitSettings.shared.isEnabled("cursor")
                 let shouldRefreshDoubao = p.id == "doubao-work" && UsageRuntime.allowsNetwork
                     && RateLimitSettings.shared.isEnabled("doubao-work")
                     && (forceAccountRead || RateLimitCoordinator.allowsKeychainAccess)
@@ -364,24 +411,8 @@ final class UsageViewModel: ObservableObject {
                                 let savedStatus = await DoubaoWorkStore.shared.status()
                                 confirmedRemoteResult = savedStatus.error == nil && savedStatus.lastSyncAt != nil
                             }
-                            if shouldRefreshCursor, let cursor = p as? CursorProvider {
-                                guard await RateLimitCoordinator.canCommitAccountRead(p.id, revision: accountRevision) else {
-                                    throw ScanFailure.cancelled
-                                }
-                                await self?.publishLocalResult(id: p.id, ticket: ticket, completedLocalRead: true,
-                                    accountRevision: accountRevision)
-                                context.setStage(.networking)
-                                let changed = try await cursor.refreshFromNetwork()
-                                try ScanContext.checkCancellation()
-                                guard await RateLimitCoordinator.canCommitAccountRead(p.id, revision: accountRevision) else {
-                                    throw ScanFailure.cancelled
-                                }
-                                confirmedRemoteResult = true
-                                if changed { records = try await cursor.fetchDailyRecords() }
-                            }
                             if shouldRefreshDoubao {
-                                await self?.publishLocalResult(id: p.id, ticket: ticket, completedLocalRead: true,
-                                    accountRevision: accountRevision)
+                                await self?.publishLocalResult(id: p.id, ticket: ticket, accountRevision: accountRevision)
                                 context.setStage(.networking)
                                 let status = try await RateLimitCoordinator.refreshDoubaoForRead(force: forceAccountRead,
                                     revision: accountRevision, round: round)
@@ -402,7 +433,7 @@ final class UsageViewModel: ObservableObject {
                             context.setStage(.finished)
                             return ReadResult(id: p.id, recordCount: records.count, progress: context.snapshot(), failure: nil,
                                               confirmedRemoteResult: confirmedRemoteResult,
-                                              accountRevision: shouldRefreshCursor || shouldRefreshDoubao ? accountRevision : nil)
+                                              accountRevision: shouldRefreshDoubao ? accountRevision : nil)
                         } catch {
                             let failure = ScanFailure.classify(error)
                             context.recordFailure(failure)
@@ -469,7 +500,7 @@ final class UsageViewModel: ObservableObject {
         scanProgress = nil
         isFirstScan = false
 
-        // 2) 收尾聚合(保证终态完整)。Cursor 此刻读的是已有 mirror(可能是旧值)。
+        // 2) 收尾聚合(保证终态完整)。
         await commitAggregation(providerIds: providerIds, log: log)
         let saved = await FileMtimeCache.shared.saveToDisk()
         let loaded = await FileMtimeCache.shared.loadResult
@@ -490,6 +521,13 @@ final class UsageViewModel: ObservableObject {
         ProviderVisibilitySettings.shared.autoConfigureFirstRunIfNeeded(providerIdsToKeep: keep)
         // 每次刷新顺带扫一遍 Qoder 的 env 开关状态，驱动弹层/设置页横幅。
         QoderUsageStatus.shared.refresh()
+        // 源文件已被删掉的解析结果：每次启动清一次（v0.3.49，见 `ScanCheckpointStore.prune`）
+        if !prunedCheckpoints {
+            prunedCheckpoints = true
+            Task.detached(priority: .utility) {
+                ScanCheckpointStore(directory: ScanCheckpointStore.sharedDirectory).prune()
+            }
+        }
         // 远程价目表每日条件拉取（内部 24h 节流 + ETag 304，非到期零开销；详见 RemotePricing）
         if UsageRuntime.allowsNetwork {
             Task.detached(priority: .utility) { await RemotePricing.shared.refreshIfNeeded() }
@@ -523,6 +561,7 @@ final class UsageViewModel: ObservableObject {
         readStates[id]?.failure = .timedOut
         readStates[id]?.outcome = .failed
         readStates[id]?.finishedAt = Date()
+        noteReadOutcome(id, failure: .timedOut)
         if let progress = scanContexts[id]?.snapshot() { readStates[id]?.progress = progress }
         readLifecycle.record(.providerFinished, round: round, provider: id,
                              outcome: .failed, failure: .timedOut)
@@ -541,45 +580,14 @@ final class UsageViewModel: ObservableObject {
         }
     }
 
-    private func publishLocalResult(id: String, ticket: ProviderReadTickets.Ticket, completedLocalRead: Bool = false,
+    private func publishLocalResult(id: String, ticket: ProviderReadTickets.Ticket,
                                     accountRevision: QuotaReadGenerations.Token? = nil) async {
         guard readTickets.isCurrent(id, ticket: ticket) else { return }
         await recomputeFromCache()
         let entries = await FileMtimeCache.shared.allEntries()
         guard readTickets.isCurrent(id, ticket: ticket) else { return }
         if let accountRevision, !RateLimitCoordinator.canCommitAccountRead(id, revision: accountRevision) { return }
-        let hasHistory = ProviderReadCompletion.hasLocalHistory(providerID: id, entries: entries)
-        readStates[id]?.hasHistory = hasHistory
-        if hasHistory && completedLocalRead { offerFirstResult(round: readRounds[id], provider: id, kind: .usage) }
-    }
-
-    private func offerFirstResult(round: Int? = nil, provider: String, kind: FirstResultKind) {
-        guard !firstResultShown else { return }
-        let trigger = round.flatMap { readLifecycle.trigger(for: $0) } ?? .account
-        firstResultPresentation.offer(provider: provider, kind: kind, round: round, trigger: trigger)
-        presentationRevision += 1
-    }
-
-    func presentationEvidence(for provider: String, kind: FirstResultKind) -> FirstResultEvidence? {
-        guard !firstResultShown else { return nil }
-        return firstResultPresentation.evidence(provider: provider, kind: kind)
-    }
-
-    /// Only called by a value view after an actual visible AppKit drawing pass.
-    /// Visibility and the candidate generation are checked again after the asynchronous hop.
-    func confirmFirstResultDisplayed(_ evidence: FirstResultEvidence, visibility: ResultVisibility) {
-        guard !firstResultShown else { return }
-        if evidence.kind == .quota {
-            guard RateLimitSettings.shared.isEnabled(forProvider: evidence.provider),
-                  let snapshot = RateLimitStore.shared.snapshot(for: evidence.provider),
-                  QuotaReadEvidence.isTrusted(snapshot) else { return }
-        }
-        guard let accepted = firstResultPresentation.confirm(evidence, visibility: visibility) else { return }
-        readLifecycle.recordFirstResult(round: accepted.round, provider: accepted.provider,
-                                        originalTrigger: accepted.trigger)
-        firstResultShown = true
-        UsageRuntime.defaults.set(true, forKey: FirstRunMilestones.firstResultKey)
-        presentationRevision += 1
+        readStates[id]?.hasHistory = ProviderReadCompletion.hasLocalHistory(providerID: id, entries: entries)
     }
 
     func historicalTokenSummary(for provider: String) -> StatRecord? {
@@ -624,9 +632,7 @@ final class UsageViewModel: ObservableObject {
         }
         readLifecycle.record(.providerFinished, round: round, provider: result.id,
                              outcome: state.outcome, failure: state.failure)
-        if FirstRunMilestones.isSuccessfulRead(completed: true, hasTrustedRecords: trusted, failure: failure) {
-            offerFirstResult(round: round, provider: result.id, kind: .usage)
-        }
+        noteReadOutcome(result.id, failure: failure)
     }
 
     /// 从 FileMtimeCache 全量聚合并 commit 到 UI(持久账本语义)。

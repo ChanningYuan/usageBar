@@ -21,40 +21,6 @@ final class FirstRunStateTests: XCTestCase {
         XCTAssertFalse(ProviderReadCompletion.hasLocalHistory(providerID: "claude-code", entries: [entry]))
     }
 
-    func testGuideDismissalAndFirstResultHaveIndependentKeys() {
-        XCTAssertNotEqual(FirstRunMilestones.guideDismissedKey, FirstRunMilestones.firstResultKey)
-        var preferences: [String: Bool] = [:]
-        preferences[FirstRunMilestones.guideDismissedKey] = true
-        XCTAssertTrue(preferences[FirstRunMilestones.guideDismissedKey] ?? false)
-        XCTAssertFalse(preferences[FirstRunMilestones.firstResultKey] ?? false)
-    }
-
-    func testFirstSuccessRequiresCompletedTrustedRead() {
-        for completed in [false, true] {
-            for hasRecords in [false, true] {
-                XCTAssertEqual(
-                    FirstRunMilestones.isSuccessfulRead(completed: completed,
-                        hasTrustedRecords: hasRecords, failure: nil),
-                    completed && hasRecords)
-            }
-        }
-    }
-
-    func testEveryFailurePreventsFirstSuccessEvenWhenHistoryExists() {
-        for failure in ScanFailure.allCases {
-            XCTAssertFalse(FirstRunMilestones.isSuccessfulRead(completed: true,
-                hasTrustedRecords: true, failure: failure), failure.rawValue)
-        }
-    }
-
-    func testTrustedZeroDoesNotNeedPositiveTokenAmount() {
-        // Trust is about a completed observation, not a token > 0 condition.
-        XCTAssertTrue(FirstRunMilestones.isSuccessfulRead(completed: true,
-            hasTrustedRecords: true, failure: nil))
-        XCTAssertFalse(FirstRunMilestones.isSuccessfulRead(completed: true,
-            hasTrustedRecords: false, failure: nil))
-    }
-
     func testDisabledRecordingRemainsActionableEvenWithTrustedHistory() {
         for provider in ["qoder-cli", "qwen-work"] {
             let outcome = ProviderReadCompletion.outcome(providerID: provider, hasTrustedRecords: true,
@@ -110,7 +76,7 @@ final class FirstRunStateTests: XCTestCase {
     }
 
     func testAuthorizedZeroRemainsReadyButUnconfirmedRemoteAbsenceNeedsAuthorization() {
-        for provider in ["cursor", "doubao-work"] {
+        for provider in ["doubao-work"] {
             XCTAssertEqual(ProviderReadCompletion.outcome(providerID: provider, hasTrustedRecords: true,
                 failure: nil, isPresent: true, recordingEnabled: nil), .ready)
             XCTAssertEqual(ProviderReadCompletion.outcome(providerID: provider, hasTrustedRecords: false,
@@ -119,7 +85,7 @@ final class FirstRunStateTests: XCTestCase {
     }
 
     func testLoginFailureOffersManualHelpWithoutBeingTreatedAsSuccessfulRead() {
-        var loggedOut = ProviderReadState(id: "cursor", outcome: .failed, hasHistory: true)
+        var loggedOut = ProviderReadState(id: "doubao-work", outcome: .failed, hasHistory: true)
         loggedOut.failure = .notLoggedIn
         XCTAssertTrue(loggedOut.offersAuthorizationHelp)
         XCTAssertFalse(loggedOut.isSuccessful)

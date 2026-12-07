@@ -16,14 +16,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarController = StatusBarController()
         // 记豆包工作在本机最前面的时段：今日判断「本机用过没」要用（v0.3.48）
         DoubaoWorkForegroundTracker.shared.start()
-        if UsageRuntime.isIsolated {
-            // A real, independent window makes the actual test app reachable by accessibility
-            // tools even when its menu-bar item is hidden behind the camera housing.
-            NSApp.setActivationPolicy(.regular)
-            if let model = statusBarController?.viewModel {
-                ReadStatusWindowController.shared.show(model: model)
-            }
-        }
     }
 
     private func installApplicationMenu() {

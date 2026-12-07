@@ -15,6 +15,7 @@ final class LaunchAtLoginSettings: ObservableObject {
 
     /// UI 镜像；真值在系统登录项登记表里（SMAppService.status），refresh() 时回读
     @Published private(set) var isEnabled = false
+    /// 这次点开关被系统拦下时的临时提示（v0.3.49）：关掉设置窗口就清掉，不常驻；开关照系统实际状态回读
     @Published private(set) var errorMessage: String?
 
     /// 登录项登记只对真正的 .app 包有意义；debug 裸可执行文件（swift build 产物）下开关置灰，
@@ -30,13 +31,16 @@ final class LaunchAtLoginSettings: ObservableObject {
         isEnabled = SMAppService.mainApp.status == .enabled
     }
 
-    func setEnabled(_ on: Bool) {
+    /// `userInitiated` = 用户在设置页点了开关。首次启动的自动登记失败不提示（用户没点过，提示会莫名其妙）
+    func setEnabled(_ on: Bool, userInitiated: Bool = true) {
         errorMessage = nil
         do {
             if on { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
         } catch {
-            errorMessage = "系统未允许更改开机启动。请在系统设置 → 通用 → 登录项中检查 usageBar；其他统计功能不受影响。"
+            if userInitiated {
+                errorMessage = on ? "系统没允许开机启动，开关已恢复成关。" : "系统没允许关闭开机启动，开关已恢复成开。"
+            }
         }
         refresh()
     }
@@ -47,6 +51,11 @@ final class LaunchAtLoginSettings: ObservableObject {
         guard UsageRuntime.allowsSystemChanges, Bundle.main.bundlePath.hasSuffix(".app") else { return }
         guard !UsageRuntime.defaults.bool(forKey: Self.autoEnabledKey) else { return }
         UsageRuntime.defaults.set(true, forKey: Self.autoEnabledKey)
-        if !isEnabled { setEnabled(true) }
+        if !isEnabled { setEnabled(true, userInitiated: false) }
     }
+
+    func clearError() { errorMessage = nil }
+
+    /// 打开 macOS「系统设置 → 通用 → 登录项」
+    func openSystemLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 }

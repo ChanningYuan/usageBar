@@ -149,8 +149,7 @@ final class UsageRuntimeTests: XCTestCase {
         XCTAssertFalse(UsageRuntime.allowsSystemChanges)
         let prefix = UsageRuntime.stateDirectory.path + "/"
         let paths = [FileMtimeCache.diskPath, RateLimitStore.diskPath, QuotaHistoryStore.defaultPath,
-                     QwenWorkBillingStore.defaultPath, DoubaoWorkStore.defaultPath,
-                     URL(fileURLWithPath: CursorProvider.mirrorFilePath)]
+                     QwenWorkBillingStore.defaultPath, DoubaoWorkStore.defaultPath]
         for path in paths { XCTAssertTrue(path.path.hasPrefix(prefix), path.lastPathComponent) }
         XCTAssertTrue(QoderUsageEnvGate.profilePath.path.hasPrefix(UsageRuntime.configurationHomeDirectory.path + "/"))
         XCTAssertNil(QwenWorkWebTokenKeychain.load())

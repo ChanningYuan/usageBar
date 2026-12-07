@@ -16,7 +16,7 @@ final class ReadLifecycleLogTests: XCTestCase {
 
     func testDoesNotAcceptPrivateProviderTextOrUnknownRound() {
         var log = ReadLifecycleLog(providerIDs: ["codex"], now: 100)
-        log.record(.diagnosticCopied, now: 100)
+        log.record(.stopRequested, now: 100)
         XCTAssertTrue(log.events.isEmpty)
         let round = log.begin(trigger: .manual, now: 100)
         log.record(.detected, round: round, provider: "/Users/private/account@example.invalid", now: 101)
@@ -52,15 +52,14 @@ final class ReadLifecycleLogTests: XCTestCase {
         XCTAssertEqual(log.events.last?.round, slow)
     }
 
-    func testEventVocabularyIncludesUserAndFirstResultActions() {
+    func testEventVocabularyIncludesUserActions() {
         var log = ReadLifecycleLog(providerIDs: ["codex"], now: 100)
         let round = log.begin(trigger: .startup, now: 100)
         for kind in ReadLifecycleKind.allCases where kind != .started {
             log.record(kind, round: round, provider: "codex", now: 101)
         }
         XCTAssertEqual(Set(log.events.map(\.kind)), Set(ReadLifecycleKind.allCases))
-        XCTAssertTrue(log.render().contains("firstResultDisplayed"))
-        XCTAssertTrue(log.render().contains("diagnosticCopied"))
+        XCTAssertTrue(log.render().contains("retryRequested"))
     }
 
     func testUnfinishedRoundsAreAlsoBoundedAndLossIsVisible() {
@@ -74,9 +73,9 @@ final class ReadLifecycleLogTests: XCTestCase {
 
     func testAccountResultDoesNotInventNetworkStartEvent() {
         var log = ReadLifecycleLog(providerIDs: ["codex"], now: 0)
-        log.recordStandalone(.firstResultDisplayed, trigger: .account, provider: "codex", now: 3)
+        log.recordStandalone(.providerFinished, trigger: .account, provider: "codex", now: 3)
         XCTAssertEqual(log.events.count, 1)
-        XCTAssertEqual(log.events.first?.kind, .firstResultDisplayed)
+        XCTAssertEqual(log.events.first?.kind, .providerFinished)
         XCTAssertEqual(log.events.first?.trigger, .account)
         XCTAssertEqual(log.events.first?.elapsed, 3)
     }
@@ -84,31 +83,10 @@ final class ReadLifecycleLogTests: XCTestCase {
     func testRejectedStandaloneEventsCannotAccumulateHiddenRounds() {
         var log = ReadLifecycleLog(providerIDs: ["codex"], now: 0)
         for _ in 0..<1024 {
-            log.recordStandalone(.firstResultDisplayed, trigger: .account, provider: "private-value")
+            log.recordStandalone(.providerFinished, trigger: .account, provider: "private-value")
         }
         XCTAssertEqual(log.latestRound, 0)
         XCTAssertEqual(log.retainedTriggerCount, 0)
         XCTAssertTrue(log.events.isEmpty)
-    }
-
-    func testOwnedQuotaFirstResultKeepsExplicitRoundAndOriginalTrigger() {
-        for trigger in [ReadTrigger.startup, .manual, .retry] {
-            var log = ReadLifecycleLog(providerIDs: ["doubao-work", "codex"], now: 0)
-            let owned = log.begin(trigger: trigger, now: 0)
-            _ = log.begin(trigger: .automatic, now: 1)
-            log.recordFirstResult(round: owned, provider: "doubao-work", now: 2)
-            XCTAssertEqual(log.latestRound, 2, "An owned result must not invent an account round")
-            XCTAssertEqual(log.events.last?.round, owned)
-            XCTAssertEqual(log.events.last?.trigger, trigger)
-            XCTAssertEqual(log.events.last?.kind, .firstResultDisplayed)
-        }
-    }
-
-    func testIndependentQuotaResultDoesNotBorrowSameProviderActiveRound() {
-        var log = ReadLifecycleLog(providerIDs: ["doubao-work"], now: 0)
-        let active = log.begin(trigger: .startup, now: 0)
-        log.recordFirstResult(round: nil, provider: "doubao-work", now: 1)
-        XCTAssertNotEqual(log.events.last?.round, active)
-        XCTAssertEqual(log.events.last?.trigger, .account)
     }
 }

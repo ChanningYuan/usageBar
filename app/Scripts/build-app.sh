@@ -35,7 +35,10 @@ echo "→ 跑全部单元测试（发版前必须全绿，不通过就停止构�
 # 2026-09-17 加：此前 build-app.sh 不跑测试，是否跑全靠发版的人记得。测试不过的代码不该走到签名公证。
 cd "$PROJECT_DIR"
 TEST_LOG="$(mktemp -t usagebar-tests)"
-if swift test > "$TEST_LOG" 2>&1; then
+# 测试一律写独立目录：不加 USAGEBAR_TEST_ROOT 时测试会写正式数据目录，发版构建曾因此清空额度快照（0.3.49 修）
+TEST_ROOT="$(mktemp -d -t usagebar-test-root)"
+if USAGEBAR_TEST_ROOT="$TEST_ROOT" swift test > "$TEST_LOG" 2>&1; then
+  rm -rf "$TEST_ROOT"
   TEST_SUMMARY="$(grep -E "Executed [0-9]+ tests, with" "$TEST_LOG" | tail -1 | sed 's/^[[:space:]]*//')"
   echo "   ✓ ${TEST_SUMMARY}"
   rm -f "$TEST_LOG"
@@ -43,6 +46,7 @@ else
   echo "   ❌ 单元测试没通过，停止构建。失败项："
   grep -E "error:|failed" "$TEST_LOG" | head -20 | sed 's/^/     /'
   echo "   完整日志：$TEST_LOG"
+  rm -rf "$TEST_ROOT"
   exit 1
 fi
 

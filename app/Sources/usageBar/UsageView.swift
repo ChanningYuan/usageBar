@@ -39,7 +39,6 @@ enum ProviderMetaLookup {
         "doubao-work": .init(id: "doubao-work", displayName: "豆包工作", brandColor: "#3C7BFF"),
         "codex": .init(id: "codex", displayName: "Codex", brandColor: "#10A37F"),
         "workbuddy": .init(id: "workbuddy", displayName: "WorkBuddy", brandColor: "#5B5BD6"),
-        "cursor": .init(id: "cursor", displayName: "Cursor", brandColor: "#000000"),
         "opencode": .init(id: "opencode", displayName: "OpenCode", brandColor: "#F59E0B"),
     ]
 
@@ -196,16 +195,6 @@ struct ProviderIcon: View {
                 } else {
                     Color.clear.frame(width: size, height: size)
                 }
-            case "cursor":
-                // Cursor:官方彩色 app 图标(黑底银灰立体方块,自带圆角背景,抽自 Cursor.app)
-                if let img = BundleIconLoader.load(name: "cursor", ext: "png") {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: size, height: size)
-                } else {
-                    Color.clear.frame(width: size, height: size)
-                }
             case "opencode":
                 // OpenCode:官方像素风方块 mark(brand 页双变体:浅色黑框/深色白框,黑框在深色主题下会隐形)
                 if let img = BundleIconLoader.load(
@@ -259,6 +248,7 @@ struct UsageRootView: View {
     @ObservedObject var quotaSettings: RateLimitSettings = .shared
     @ObservedObject var quotaStore: RateLimitStore = .shared   // 快照到达时重算弹窗高度
     @State private var quotaPillHeights: [String: CGFloat] = [:]
+    @State private var noticeHeight: CGFloat = 0
 
     /// GitHub mark(模板图,跟随明暗主题色),给 footer 的"去 GitHub"入口用
     private static let githubIcon: NSImage? = {
@@ -327,22 +317,62 @@ struct UsageRootView: View {
         viewModel.stats.first { $0.provider == pid }?.token ?? 0
     }
 
+    /// 豆包工作开着额度与积分、同步时发现登录过期 → 「豆包工作登录已失效 打开豆包工作 ›」（v0.3.49）
+    private func showsDoubaoLoginHint(for pid: String) -> Bool {
+        pid == "doubao-work" && visibleProviderIds.contains(pid) && quotaSettings.isEnabled("doubao-work")
+            && viewModel.lastFailures["doubao-work"] == .notLoggedIn
+    }
+
+    /// Claude Code 额度从没开过：今日这一行下面提示一次能看到什么（v0.3.49 新装默认只开 Codex）。
+    /// 开过一次（走完引导）就不再提示，之后关掉也不提示。不为它单独挂出一行：Claude Code 今天有用量才显示
+    private func showsClaudeQuotaHint(for pid: String) -> Bool {
+        pid == "claude-code" && viewModel.window == .today && !viewModel.isReadingWithoutResult(pid)
+            && !quotaSettings.isEnabled("claude-code") && !quotaSettings.isConfigured("claude-code")
+    }
+
+    /// 弹层里一行工具下面挂的那行提示。v0.3.49 起所有工具状态都用 0.3.48 已有的这一种样式（spec 3.1）：
+    /// 橙色图标 = 要你处理，灰色图标 = 知道就行；每条都带一个行动点，做不了什么的情况不提示
+    private enum RowHint: Equatable {
+        case recordingOff, restart(String), doubaoQuotaOff, doubaoLoggedOut, stuck, claudeQuotaOff
+    }
+
+    private func rowHint(for pid: String) -> RowHint? {
+        if showsQoderHint(for: pid) { return .recordingOff }
+        if showsRestartHint(for: pid) { return .restart(restartHintText(for: pid)) }
+        if showsDoubaoEnableHint(for: pid) { return .doubaoQuotaOff }
+        if showsDoubaoLoginHint(for: pid) { return .doubaoLoggedOut }
+        if viewModel.isStuck(pid) && !viewModel.isReadingWithoutResult(pid) { return .stuck }
+        if showsClaudeQuotaHint(for: pid) { return .claudeQuotaOff }
+        return nil
+    }
+
     /// 当前要显示的提示行条数,用于算高度。
-    private var qoderHintCount: Int {
-        ["qoder-cli", "qwen-work"]
-            .filter { showsQoderHint(for: $0) || showsRestartHint(for: $0) }
-            .count
-            + (showsDoubaoEnableHint(for: "doubao-work") ? 1 : 0)
+    private var hintCount: Int {
+        displayedProviderIds.filter { rowHint(for: $0) != nil }.count
+    }
+
+    /// 列表最上面的提示块：所有工具共用的那份历史文件存不下 / 看不懂（不属于某一个工具，spec 3.3、3.4）
+    private var persistenceNotice: (title: String, body: String)? {
+        switch viewModel.persistenceFailure {
+        case .saveFailed:
+            return ("这次读取结果没能保存", "列表里的数字停在上次。请检查可用磁盘空间和文件访问权限；旧历史不会被删。")
+        case .cacheIncompatible:
+            return ("历史文件版本不兼容", "可能是用旧版 usageBar 打开了新版的历史。已阻止覆盖，历史没有丢；更新到最新版即可。")
+        case .cacheUnreadable, .permissionDenied:
+            return ("历史文件无法读取", "已保留原文件，没有覆盖。")
+        default:
+            return nil
+        }
     }
 
     /// 按行数动态算 popover 内容区高度,空状态(0 行)给个最小占位
     /// 26pt 行高 + 5pt 间距,加 16pt 上下 padding。header/footer 各约 28pt。
     private var contentHeight: CGFloat {
-        if displayedProviderIds.isEmpty && (!viewModel.guideDismissed || viewModel.isRefreshing) { return 130 }
         let n = max(displayedProviderIds.count, 1)
         // 每块 = 行 32 + 块内上下 padding 6；块间距 5；content 上下 padding 16
         var h = CGFloat(n) * 38 + CGFloat(max(0, n - 1)) * 5 + 16
-        h += CGFloat(qoderHintCount) * 23    // 未开启提示行(18) + 间距(5)，在块之外
+        h += CGFloat(hintCount) * 23    // 提示行(18) + 间距(5)，在块之外
+        if persistenceNotice != nil { h += max(noticeHeight, 60) + 8 }
         h += quotaPillsHeight  // 额度可分行，按实际高度加块内 VStack 间距
         return h
     }
@@ -380,6 +410,7 @@ struct UsageRootView: View {
             }
         }
         .onPreferenceChange(QuotaPillHeightKey.self) { quotaPillHeights = $0 }
+        .onPreferenceChange(NoticeHeightKey.self) { noticeHeight = $0 }
         .onAppear { qoderStatus.refresh() }
     }
 
@@ -443,14 +474,15 @@ struct UsageRootView: View {
     }
 
     /// 在「可见」基础上，再按当前周期过滤后**真正要展示**的 provider：
-    /// - 一般 provider / Cursor / gate 开的 Qoder：该周期 `token>0` 才显示（没用就隐藏）。
+    /// - 一般 provider / gate 开的 Qoder：该周期 `token>0` 才显示（没用就隐藏）。
+    /// - 第一次读、还没出过数的工具：先占一行「读取中…」；一直读不到 / 豆包工作登录失效：今天没用量也不藏（v0.3.49）。
     /// - gate 关的 Qoder（CLI/Work）：装了就显示（`showsQoderHint` = gate 关 + present，不分周期），
     ///   token=0 也保留并挂「去开启」——否则用户永远看不到开启引导。
     /// - **gate 开了但目标 app 没重启**：token 恒为 0，同样保留并挂「重启后开始记录」
     ///   （`showsRestartHint`）——否则整行消失、界面上零解释（0804 验收踩到）。
     ///
-    /// ⚠️ 别加「已开额度监测就常驻显示」这一条：0804 试过，副作用是今日没用量的 Codex / WorkBuddy /
-    /// Cursor 全被放出来，今日 tab 变成一堆 `—` 行。额度想常驻看就去设置页，主列表按用量走。
+    /// ⚠️ 别加「已开额度监测就常驻显示」这一条：0804 试过，副作用是今日没用量的 Codex / WorkBuddy
+    /// 全被放出来，今日 tab 变成一堆 `—` 行。额度想常驻看就去设置页，主列表按用量走。
     private var displayedProviderIds: [String] {
         func token(_ pid: String) -> Int { viewModel.stats.first { $0.provider == pid }?.token ?? 0 }
         let filtered = visibleProviderIds.filter {
@@ -459,6 +491,7 @@ struct UsageRootView: View {
                 // 豆包工作 token 恒 0：当期有积分，或还没开过额度与积分（挂「去开启」）才显示
                 || ($0 == "doubao-work" && viewModel.hasDoubaoCredits(in: viewModel.window))
                 || showsDoubaoEnableHint(for: $0)
+                || viewModel.isReadingWithoutResult($0) || showsDoubaoLoginHint(for: $0) || viewModel.isStuck($0)
         }
         // 按当前周期用量降序；token 相同（如多个 Qoder「去开启」0 行）保持原注册顺序（稳定排序）
         return filtered.enumerated()
@@ -473,22 +506,21 @@ struct UsageRootView: View {
         let maxT = viewModel.maxToken
         let visible = visibleProviderIds
         let displayed = displayedProviderIds
-        return Group {
+        return VStack(spacing: 0) {
+            if let notice = persistenceNotice {
+                noticeBlock(title: notice.title, body: notice.body)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+            }
             if visible.isEmpty {
                 centeredHint("所有 provider 都已在偏好设置中关闭")
             } else if displayed.isEmpty {
-                if !viewModel.guideDismissed || viewModel.isRefreshing {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(viewModel.isRefreshing ? "正在读取你的 AI 工具记录" : "还没有可展示的用量")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(viewModel.firstResultShown ? "当前周期暂无使用，已读取的历史可切换到累计查看。" : "无需配置全部工具。先查看检测结果，按相关提示处理即可。")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
-                        HStack {
-                            Button("查看读取状态") { ReadStatusWindowController.shared.show(model: viewModel) }
-                            if !viewModel.isRefreshing { Button("稍后处理") { viewModel.dismissGuide() } }
-                        }.controlSize(.small)
-                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                } else { centeredHint(noUsageMessage) }
+                if viewModel.noToolDetected {
+                    centeredHint("还没发现可读取的 AI 工具\n用过 Claude Code、Codex 等之后，点右下角刷新")
+                } else {
+                    centeredHint(noUsageMessage
+                        + (viewModel.window != .all && viewModel.hasAnyUsage ? "\n以前的用量，切到「累计」能看到" : ""))
+                }
             } else {
                 VStack(spacing: 5) {
                     ForEach(displayed, id: \.self) { pid in
@@ -496,8 +528,8 @@ struct UsageRootView: View {
                         // 整块（provider 行 + 额度药丸）作为一个可选中单元：悬浮高亮包住整块，点击进详情。
                         // 额度药丸只在「今日 tab + 已开启监测」时挂（额度是"此刻"状态，只属于今日；见 spec §2.3）。
                         ProviderBlockView(
-                            viewModel: viewModel,
                             stat: stat,
+                            reading: viewModel.isReadingWithoutResult(pid),
                             maxToken: maxT,
                             // 门禁由 provider 声明表决定（有 spec 才能 drill-in）；加详情页时漏改这里就是「点不进去」。
                             expandable: ProviderDetailRegistry.isDrillable(pid),
@@ -505,13 +537,7 @@ struct UsageRootView: View {
                             showsPills: viewModel.window == .today && quotaSettings.isEnabled(forProvider: pid),
                             providerId: pid
                         )
-                        if showsQoderHint(for: pid) {
-                            qoderHintRow
-                        } else if showsRestartHint(for: pid) {
-                            restartHintRow(restartHintText(for: pid))
-                        } else if showsDoubaoEnableHint(for: pid) {
-                            doubaoEnableHintRow
-                        }
+                        if let hint = rowHint(for: pid) { hintRow(hint, provider: pid) }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -548,68 +574,90 @@ struct UsageRootView: View {
         }
     }
 
-    /// 受 gate 产品用过但没开 token 统计 → 弹层在对应行下挂引导行(点「去开启」跳设置页)
-    private var qoderHintRow: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 9))
-                .foregroundStyle(.orange)
-            Text("token 统计未开启")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-            Button {
+    /// 工具行下面那一行提示（0.3.48 的样式：图标 + 一句话 + 可选的「xx ›」链接），对齐 provider 名(icon 22 + spacing 10)
+    @ViewBuilder
+    private func hintRow(_ hint: RowHint, provider pid: String) -> some View {
+        switch hint {
+        case .recordingOff:
+            // 受 gate 产品用过但没开 token 统计 → 点「去开启」跳设置页那个开关
+            hintLine(icon: "exclamationmark.triangle.fill", warn: true, text: "token 统计未开启", link: "去开启") {
+                SettingsNavigation.shared.requestFocusRecording(provider: pid)
                 SettingsWindowController.shared.showWindow()
-            } label: {
-                HStack(spacing: 2) {
-                    Text("去开启").font(.system(size: 10, weight: .medium))
-                    Image(systemName: "chevron.right").font(.system(size: 7))
-                }
             }
-            .buttonStyle(.link)
-            Spacer()
-        }
-        .padding(.leading, 32)   // 对齐 provider 名(icon 22 + spacing 10)
-        .frame(height: 18)
-    }
-
-    /// 豆包工作还没开「额度与积分」：只说开了能看到什么 + 入口（不是报错，不用警告色）。
-    private var doubaoEnableHintRow: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "info.circle.fill")
-                .font(.system(size: 9))
-                .foregroundStyle(.secondary)
-            Text("开启额度与积分后显示")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-            Button {
+        case .restart(let text):
+            // gate 已开、但目标 app 还没重启 → 数据会一直是 0。给一句解释，别让用户对着空行猜。
+            hintLine(icon: "arrow.clockwise.circle.fill", warn: false, text: text)
+        case .doubaoQuotaOff:
+            // 豆包工作还没开「额度与积分」：只说开了能看到什么 + 入口（不是报错，不用警告色）。
+            hintLine(icon: "info.circle.fill", warn: false, text: "开启额度与积分后显示", link: "去开启") {
                 SettingsNavigation.shared.requestFocusQuota(row: "doubao-work")   // 打开设置后定位到豆包工作那一行
                 SettingsWindowController.shared.showWindow()
-            } label: {
-                HStack(spacing: 2) {
-                    Text("去开启").font(.system(size: 10, weight: .medium))
-                    Image(systemName: "chevron.right").font(.system(size: 7))
-                }
             }
-            .buttonStyle(.link)
-            Spacer()
+        case .doubaoLoggedOut:
+            hintLine(icon: "exclamationmark.triangle.fill", warn: true, text: "豆包工作登录已失效", link: "打开豆包工作") {
+                if let app = DoubaoWorkEnv.appURL { NSWorkspace.shared.open(app) }
+            }
+        case .stuck:
+            hintLine(icon: "exclamationmark.triangle.fill", warn: true, text: "一直读不到，显示的是上次的数", link: "去反馈") {
+                if let url = viewModel.feedbackURL(focus: pid) { NSWorkspace.shared.open(url) }
+            }
+        case .claudeQuotaOff:
+            hintLine(icon: "info.circle.fill", warn: false, text: "开启后显示 5 小时 / 每周额度", link: "去开启") {
+                SettingsNavigation.shared.requestFocusQuota(row: "claude-code")
+                SettingsWindowController.shared.showWindow()
+            }
         }
-        .padding(.leading, 32)   // 对齐 provider 名(icon 22 + spacing 10)
-        .frame(height: 18)
     }
 
-    /// gate 已开、但目标 app 还没重启 → 数据会一直是 0。给一句解释，别让用户对着空行猜。
-    private func restartHintRow(_ text: String) -> some View {
+    private func hintLine(icon: String, warn: Bool, text: String, link: String? = nil,
+                          action: (() -> Void)? = nil) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: "arrow.clockwise.circle.fill")
+            Image(systemName: icon)
                 .font(.system(size: 9))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(warn ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
             Text(text)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+            if let link, let action {
+                Button(action: action) {
+                    HStack(spacing: 2) {
+                        Text(link).font(.system(size: 10, weight: .medium))
+                        Image(systemName: "chevron.right").font(.system(size: 7))
+                    }
+                }
+                .buttonStyle(.link)
+            }
             Spacer()
         }
         .padding(.leading, 32)
         .frame(height: 18)
+    }
+
+    /// 列表最上面的提示块（设置页「价格表已 N 天未更新」同款），右下角「去反馈」= 设置页「反馈问题」
+    private func noticeBlock(title: String, body: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(Color(hex: "#D97706"))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 10, weight: .semibold))
+                Text(body)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("去反馈") {
+                        if let url = viewModel.feedbackURL() { NSWorkspace.shared.open(url) }
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color(hex: "#D97706").opacity(0.09)))
+        .background(GeometryReader { Color.clear.preference(key: NoticeHeightKey.self, value: $0.size.height) })
     }
 
     /// 只算可见 provider 的合计
@@ -622,17 +670,15 @@ struct UsageRootView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Text("\(viewModel.isRefreshing ? "已读取" : "合计") \(formatTokens(visibleGrandTotal))")
+            Text("合计 \(formatTokens(visibleGrandTotal))")
                 .font(.system(size: 11, weight: .medium, design: .monospaced))   // 统一 11pt medium
                 .copyableExact(visibleGrandTotal)
 
             Spacer()
 
-            Button { ReadStatusWindowController.shared.show(model: viewModel) } label: {
-                statusLabel.font(.system(size: 10))
-            }
-            .buttonStyle(.plain)
-            .help("查看各工具读取状态、停止、重试与诊断")
+            statusLabel
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)   // 刷新状态属次要信息，与缓存% 同层次调淡
 
             Spacer()
 
@@ -688,20 +734,17 @@ struct UsageRootView: View {
                 ProgressView().controlSize(.mini)
                 // 首扫（缓存为空的第一次全量索引）给进度预期,别让用户以为卡死（0709 R2）;
                 // 常规刷新维持原有轻提示。
-                if let p = viewModel.scanProgress {
-                    Text("读取中 \(p.done)/\(p.total) · 查看")
+                if viewModel.isFirstScan, let p = viewModel.scanProgress {
+                    Text("第一次读取历史记录…（\(p.done)/\(p.total)）")
                 } else {
                     Text("刷新中…")
                 }
             }
-        } else if viewModel.persistenceFailure != nil || viewModel.orderedReadStates.contains(where: \.needsAttention) {
-            Label("有待处理项 · 查看", systemImage: "exclamationmark.circle")
-                .foregroundStyle(.orange)
         } else if viewModel.justRefreshed {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-                Text("本轮读取结束")
+                Text("已更新")
                     .foregroundStyle(.green)
             }
             .transition(.opacity)
@@ -724,8 +767,9 @@ struct UsageRootView: View {
 /// 「provider 行 + 额度药丸」作为一个可选中块：悬浮高亮整块、点击进详情。
 /// 高亮包住行与药丸（此前只高亮行、药丸露在外面）；不再显示悬浮右箭头（每次悬浮都推一下、抖）。
 struct ProviderBlockView: View {
-    @ObservedObject var viewModel: UsageViewModel
     let stat: StatRecord
+    /// 第一次读、还没出过数：数字位写「—」，原来写缓存命中的位置写「读取中…」
+    var reading = false
     let maxToken: Int
     let expandable: Bool
     let onExpand: (() -> Void)?
@@ -735,16 +779,8 @@ struct ProviderBlockView: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            ProviderRowView(stat: stat, maxToken: maxToken)
-                .confirmsFirstResult(stat.token > 0 ? viewModel.presentationEvidence(for: providerId, kind: .usage) : nil,
-                                     model: viewModel)
-            if showsPills {
-                let snapshot = RateLimitStore.shared.snapshot(for: providerId)
-                let hasVisibleQuota = snapshot.map { !$0.windows.isEmpty && QuotaReadEvidence.isTrusted($0) } ?? false
-                QuotaPillsRow(providerId: providerId)
-                    .confirmsFirstResult(hasVisibleQuota ? viewModel.presentationEvidence(for: providerId, kind: .quota) : nil,
-                                         model: viewModel)
-            }
+            ProviderRowView(stat: stat, maxToken: maxToken, reading: reading)
+            if showsPills { QuotaPillsRow(providerId: providerId) }
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
@@ -765,6 +801,7 @@ struct ProviderBlockView: View {
 struct ProviderRowView: View {
     let stat: StatRecord
     let maxToken: Int
+    var reading = false
     @State private var hoveringCache = false
 
     private var meta: ProviderMeta { ProviderMetaLookup.meta(for: stat.provider) }
@@ -784,7 +821,12 @@ struct ProviderRowView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 8)
-                    if cached > 0 {
+                    if reading {
+                        // 和「缓存命中」同字号同灰度，占它的位置（v0.3.49）
+                        Text("读取中…")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    } else if cached > 0 {
                         // 缓存命中率（次要）；hover 它 → 弹绝对值拆分气泡（缓存信息聚在一处）
                         Text(String(format: "%.1f%% 缓存命中", Double(cached) / Double(stat.token) * 100))
                             .font(.system(size: 9))
@@ -802,7 +844,7 @@ struct ProviderRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // 右侧：数字（统一 11pt medium；用整行高 frame 让它按「整个 provider 容器」垂直居中；虚线贴紧）
-            Text(formatTokens(stat.token))
+            Text(reading ? "—" : formatTokens(stat.token))
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(stat.token > 0 ? .primary : .secondary)
                 .overlay(alignment: .bottom) {
@@ -944,4 +986,10 @@ private struct CopyableExact: ViewModifier {
 
 private extension View {
     func copyableExact(_ value: Int) -> some View { modifier(CopyableExact(value: value)) }
+}
+
+/// 列表顶上提示块的实际高度（弹层高度要把它算进去）
+struct NoticeHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }

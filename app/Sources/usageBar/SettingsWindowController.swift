@@ -39,5 +39,7 @@ final class SettingsWindowController: NSObject {
 extension SettingsWindowController: NSWindowDelegate {
     nonisolated func windowWillClose(_ notification: Notification) {
         // 不释放,下次 showWindow 复用(避免 SwiftUI 状态丢失)
+        // 开机启动被拦的提示只在这一次出现，关窗口就清掉（v0.3.49）
+        Task { @MainActor in LaunchAtLoginSettings.shared.clearError() }
     }
 }

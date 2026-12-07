@@ -4,8 +4,8 @@ import SwiftUI
 
 /// 账号额度监测开关（v0.3.24，持久化 UserDefaults）。
 ///
-/// 逻辑开关：`codex` / `claude-code` / `qoder` / `qwen-work` / `doubao-work` / `cursor` / `workbuddy`。
-/// - 新安装默认关闭账号额度读取；用户主动开启并查看数据访问说明。
+/// 逻辑开关：`codex` / `claude-code` / `qoder` / `qwen-work` / `doubao-work` / `workbuddy`。
+/// - 新安装只开 Codex（零弹窗、不改任何东西，v0.3.49）；其余由用户主动开启并查看数据访问说明。
 /// - 已有明确选择优先保留；有历史但没有保存过选择的升级用户延续旧默认。
 /// - 本地用量日志读取与账号额度开关分开，不因未开启额度而停止本地统计。
 ///
@@ -15,11 +15,13 @@ final class RateLimitSettings: ObservableObject {
     static let shared = RateLimitSettings()
 
     /// 逻辑开关 id（≠ provider 实例 id：qoder 覆盖 CLI / IDE）
-    static let logicalIds = ["codex", "claude-code", "qoder", "qwen-work", "doubao-work", "cursor", "workbuddy"]
-    /// 升级用户保留原默认：这些来源可能联网，真正的新用户需主动开启。
+    static let logicalIds = ["codex", "claude-code", "qoder", "qwen-work", "doubao-work", "workbuddy"]
+    /// 有历史、但从没保存过选择的升级用户：保留原默认（Cursor 已于 v0.3.49 下架）。
     /// Claude / Qoder / 千问办公 / 豆包工作涉及钥匙串授权，默认关，让用户主动开 + 走引导。
     /// ⚠️ 豆包工作的额度**和积分**都靠这一个开关（没有本地日志可读）：关着时主列表那一行没有数，只挂「去开启」。
-    static let defaultEnabled: Set<String> = ["codex", "workbuddy", "cursor"]
+    static let defaultEnabled: Set<String> = ["codex", "workbuddy"]
+    /// 新安装只开 Codex：走官方 CLI、凭据由 CLI 自管，不弹钥匙串、不改别的软件的配置（v0.3.49）。
+    static let newInstallEnabled: Set<String> = ["codex"]
 
     @Published private(set) var enabled: Set<String> {
         didSet { UsageRuntime.defaults.set(Array(enabled), forKey: Keys.enabled) }
@@ -67,9 +69,9 @@ final class RateLimitSettings: ObservableObject {
         } else {
             let hasExistingHistory = FileManager.default.fileExists(
                 atPath: UsageRuntime.stateDirectory.appendingPathComponent("file-cache.json").path)
-            let initialEnabled: Set<String> = hasExistingHistory ? Self.defaultEnabled : []
+            let initialEnabled: Set<String> = hasExistingHistory ? Self.defaultEnabled : Self.newInstallEnabled
             enabled = initialEnabled
-            // Save this before the first scan creates a ledger: restarting must not enable networking.
+            // Save this before the first scan creates a ledger: a restart must not switch to the upgrade defaults.
             UsageRuntime.defaults.set(Array(initialEnabled), forKey: Keys.enabled)
         }
         if let d = UsageRuntime.defaults.dictionary(forKey: Keys.dataSources) as? [String: String] {

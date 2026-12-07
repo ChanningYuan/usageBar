@@ -183,6 +183,21 @@ struct SettingsView: View {
             }
             .buttonStyle(.link)
             .help("在 GitHub 上点个 Star ⭐")
+            // 「反馈问题」：打开 GitHub 新建 issue 页，正文预填诊断，点 Create 才提交（v0.3.49，spec 6.1）
+            Button(action: {
+                if let url = SettingsWindowController.shared.viewModel?.feedbackURL() ?? URL(string: FeedbackLink.newIssue) {
+                    NSWorkspace.shared.open(url)
+                }
+            }) {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.bubble")
+                        .font(.system(size: 10))
+                    Text("反馈问题")
+                }
+                .font(.system(size: 10))
+            }
+            .buttonStyle(.link)
+            .help("打开 GitHub 新建问题，正文已填好诊断，提交前能看、能删改")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -286,13 +301,21 @@ struct SettingsView: View {
             .padding(.leading, 2)
 
             if let error = launchAtLogin.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.orange)
-            }
-            Button("首次使用与读取诊断…") {
-                if let model = SettingsWindowController.shared.viewModel {
-                    ReadStatusWindowController.shared.show(model: model)
+                // 临时提示：只在这次点开关被系统拦下时出现，关掉设置窗口就没了（v0.3.49）
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(error).font(.system(size: 10)).foregroundStyle(.orange)
+                    Button {
+                        launchAtLogin.openSystemLoginItems()
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text("打开系统设置 → 登录项").font(.system(size: 10, weight: .medium))
+                            Image(systemName: "chevron.right").font(.system(size: 7))
+                        }
+                    }
+                    .buttonStyle(.link)
                 }
-            }.controlSize(.small)
+                .padding(.leading, 2)
+            }
 
             // 外观主题：深色 / 浅色 / 跟随系统（segmented，实时生效）
             HStack(spacing: 10) {
@@ -356,13 +379,6 @@ struct SettingsView: View {
                         if p.id == "qoder-cli" || p.id == "qwen-work" {
                             QoderUsageBanner(status: qoderStatus, product: p.id)
                                 .id("recording-\(p.id)")
-                        }
-                        if p.id == "cursor" {
-                            Text("Cursor 真实用量只在服务端，需联网获取：勾选后每次刷新会读取本机 Cursor 登录凭证并请求 cursor.com。不想联网就取消勾选。")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.leading, 32)
                         }
                     }
                 }
@@ -460,8 +476,6 @@ struct SettingsView: View {
               desc: "读取本机千问办公登录凭证，查每日 / 周期 / 长期积分的已用与额度（主列表三颗药丸、详情页额度模块）。今日已用与按会话积分只有网页登录能查到，见下面的「精确模式」。"),
         .init(id: "doubao-work", icon: "doubao-work", name: "豆包工作额度与积分",
               desc: "读取本机豆包工作的登录信息（开启时弹一次「DoubaoWork Safe Storage」钥匙串授权），联网查额度（当前时段 / 近 7 天）与逐条积分消耗明细。只读 doubao.com 的登录 cookie，不外传。豆包工作没有 token 数据，主列表数字位显示「—」，积分在详情页。"),
-        .init(id: "cursor", icon: "cursor", name: "Cursor",
-              desc: "读取本机 Cursor 登录凭证并请求 cursor.com。与「数据源 → Cursor」用同一份凭证。"),
         .init(id: "workbuddy", icon: "workbuddy", name: "WorkBuddy",
               desc: "读本机明文登录文件（零钥匙串授权）并请求 codebuddy.cn，拿信用点余额。"),
     ]

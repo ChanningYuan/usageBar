@@ -16,7 +16,6 @@ public enum ProviderPresence {
         case "doubao-work": paths = ["Library/Application Support/DoubaoWork"]; apps = ["DoubaoWork.app"]
         case "codex": paths = [".codex/sessions", ".codex/archived_sessions"]; apps = ["Codex.app", "ChatGPT.app"]
         case "workbuddy": paths = [".workbuddy/projects"]; apps = ["WorkBuddy.app"]
-        case "cursor": paths = ["Library/Application Support/Cursor"]; apps = ["Cursor.app"]
         case "opencode": paths = [".local/share/opencode"]; apps = ["OpenCode.app"]
         default: return false
         }

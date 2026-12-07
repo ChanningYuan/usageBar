@@ -7,8 +7,8 @@ public enum ReadTrigger: String, Sendable, CaseIterable {
 }
 
 public enum ReadLifecycleKind: String, Sendable, CaseIterable {
-    case started, detected, providerFinished, firstResultDisplayed, finished
-    case stopRequested, retryRequested, diagnosticPreviewed, diagnosticCopied
+    case started, detected, providerFinished, finished
+    case stopRequested, retryRequested
 }
 
 public struct ReadLifecycleEvent: Sendable, Equatable {
@@ -65,20 +65,6 @@ public struct ReadLifecycleLog: Sendable {
 
     var retainedTriggerCount: Int { triggers.count }
     public func trigger(for round: Int) -> ReadTrigger? { triggers[round] }
-
-    /// The caller supplies ownership explicitly; an independent quota read must never
-    /// borrow another simultaneous read's round just because its provider matches.
-    public mutating func recordFirstResult(round: Int?, provider: String?, originalTrigger: ReadTrigger? = nil,
-                                          now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        if let round {
-            // A bounded pending presentation may outlive the rolling event journal.
-            // Restore its captured category, never infer it from the latest round.
-            if triggers[round] == nil, let originalTrigger { triggers[round] = originalTrigger }
-            record(.firstResultDisplayed, round: round, provider: provider, now: now)
-        } else {
-            recordStandalone(.firstResultDisplayed, trigger: .account, provider: provider, now: now)
-        }
-    }
 
     public mutating func record(_ kind: ReadLifecycleKind, round: Int? = nil,
                                 provider: String? = nil, outcome: ProviderReadOutcome? = nil,

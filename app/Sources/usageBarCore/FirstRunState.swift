@@ -31,7 +31,7 @@ public struct ProviderReadState: Sendable, Identifiable {
 
     public var offersAuthorizationHelp: Bool {
         outcome == .needsAuthorization || failure == .notLoggedIn
-            || (["cursor", "doubao-work"].contains(id) && failure == .permissionDenied)
+            || (id == "doubao-work" && failure == .permissionDenied)
     }
 
     public func elapsed(at date: Date = Date()) -> TimeInterval {
@@ -70,18 +70,8 @@ public enum ProviderReadCompletion {
         // Historical usage remains visible, but must not hide the missing recording setup.
         if isPresent, recordingEnabled == false { return .needsConfiguration }
         if hasTrustedRecords { return .ready }
-        if isPresent, ["cursor", "doubao-work"].contains(providerID) { return .needsAuthorization }
+        if isPresent, providerID == "doubao-work" { return .needsAuthorization }
         return isPresent ? .noRecords : .notFound
-    }
-}
-
-public enum FirstRunMilestones {
-    public static let guideDismissedKey = "usagebar.firstRun.guideDismissed.v1"
-    public static let firstResultKey = "usagebar.firstRun.firstResult.v1"
-
-    /// A trustworthy zero is still a result. An installed app or an empty directory is not.
-    public static func isSuccessfulRead(completed: Bool, hasTrustedRecords: Bool, failure: ScanFailure?) -> Bool {
-        completed && hasTrustedRecords && failure == nil
     }
 }
 
@@ -107,5 +97,42 @@ public enum ScanDiagnosticReport {
         lines += ["", "报告仅在本地生成；复制或打开反馈页不会自动提交。",
                   "不包含账号、路径、对话、凭据或个人精确消耗。"]
         return lines.joined(separator: "\n")
+    }
+}
+
+extension ScanDiagnosticReport {
+    /// 「反馈问题」预填进 GitHub issue 正文的那段（v0.3.49）。比 `render` 紧凑：整段要放进网址，
+    /// 每个工具一行、字段用 ASCII 分隔。白名单同 `render`：只有类别、阶段、耗时、文件数，没有路径、账号、对话和用量。
+    public static func renderIssueBody(version: String, systemVersion: String, architecture: String,
+                                       optimizedBuild: Bool, states: [ProviderReadState],
+                                       persistenceFailure: ScanFailure?, focus: String?) -> String {
+        var lines = ["**遇到了什么**：（在这里写一句）", "", "---",
+                     "usageBar \(version) · macOS \(systemVersion) · \(architecture)\(optimizedBuild ? "" : " · dev")",
+                     "history: \(persistenceFailure?.rawValue ?? "ok")"]
+        if let focus, states.contains(where: { $0.id == focus }) { lines.append("focus: \(focus)") }
+        for state in states {
+            let p = state.progress
+            let warnings = p?.warnings.map(\.rawValue).joined(separator: ",") ?? ""
+            lines.append(String(format: "%@: %@ | %@ | %.1fs | files %d/%d | err %@ | warn %@",
+                                state.id, state.outcome.rawValue, p?.stage.rawValue ?? "detecting", state.elapsed(),
+                                p?.completedFiles ?? 0, p?.cacheHits ?? 0, state.failure?.rawValue ?? "none",
+                                warnings.isEmpty ? "none" : warnings))
+        }
+        lines += ["", "（自动填入：只有版本、系统、各工具状态、耗时、文件数和错误类别；不含路径、账号、对话和精确用量）"]
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// 打开 GitHub 新建 issue 页（正文预填）。只拼网址、不发请求：用户在网页上点 Create 才提交。
+public enum FeedbackLink {
+    public static let newIssue = "https://github.com/ChanningYuan/usageBar/issues/new"
+    /// 网址超过这个长度时退回空白 issue 页（GitHub 对过长的网址会直接报错）
+    public static let maximumURLLength = 8000
+
+    public static func newIssueURL(body: String) -> URL? {
+        var components = URLComponents(string: newIssue)
+        components?.queryItems = [URLQueryItem(name: "body", value: body)]
+        if let url = components?.url, url.absoluteString.utf8.count <= maximumURLLength { return url }
+        return URL(string: newIssue)
     }
 }
