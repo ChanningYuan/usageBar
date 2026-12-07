@@ -5,44 +5,22 @@
         <item>
             <description><![CDATA[
 <style>a{color:#8a8a8e;text-decoration:none}a:hover{text-decoration:underline}hr{border:none;border-top:1px solid rgba(128,128,128,.28);margin:16px 0 12px}.full-log{font-size:.92em}</style>
-<h3>usageBar 0.3.49</h3>
-<p><b>新增</b></p>
-<ul>
-<li><b>第一次打开就看得到读到哪了</b>：还没读出数的工具先在列表里占一行「读取中…」，读完变成数字；底部写「第一次读取历史记录…（3/9）」。</li>
-<li><b>设置页「反馈问题」</b>：在底栏「在 GitHub 点个 Star」旁边。点了打开 GitHub 新建问题的页面，正文已经填好诊断（版本、系统、各工具的读取状态和错误类别；不含路径、账号、对话和精确用量），能看、能删改，点「Create」才会提交。</li>
-</ul>
-<p><b>改进</b></p>
-<ul>
-<li>出了问题的工具，在那一行下面直接说清楚，并给出一步能做的事：同一个工具连续 3 次读不到 →「去反馈」；豆包工作登录已失效 →「打开豆包工作」。只失败一次、断网时不提示，下次刷新自动重读。</li>
-<li>某个工具读取卡住（比如在等一个没人点的系统授权框）2 分钟没有进展，就先停下，不再挡住其他工具和之后的自动刷新。</li>
-<li>历史文件存不下、或者看不懂（比如用旧版 usageBar 打开了新版的历史）时，列表最上面说明原因，并且不会覆盖原文件。</li>
-<li>打开开机启动被系统拦下时，临时提示一句，并给出「打开系统设置 → 登录项」。</li>
-<li>今天没有用量、但以前有时，提示可以切到「累计」查看；一个支持的工具都没发现时，也有单独的说明。</li>
-<li>Claude Code 的额度从没开过时，今日那一行提示「开启后显示 5 小时 / 每周额度」。</li>
-<li>新安装默认只开 Codex 的账号额度读取（不弹授权框，也不改别的软件的配置）；已有用户的设置不变。</li>
-<li>读取中再按刷新或到了定时刷新，并进正在读的这一轮，不再把同一批文件读两遍；读到一半退出，下次只补没读完的部分。</li>
-</ul>
-<p><b>变更</b></p>
-<ul>
-<li><b>不再统计 Cursor</b>：设置页和主列表里都没有 Cursor 了。以前记下的 Cursor 用量保留在本机，不删除。</li>
-</ul>
+<h3>usageBar 0.3.50</h3>
 <p><b>修复</b></p>
 <ul>
-<li>个别日志文件读不了、或者日志里有坏行时，只跳过那一处，其余照常统计；以前会让整个工具这一轮都不更新。</li>
-<li>Codex：某个对话文件这次读不了时，只保留它上次的数，其他对话照常更新；原对话读不了时，从它分叉出来的对话也保留上次的数，不会把复制进来的那段算成新用量。</li>
-<li>Codex 侧栏给对话改名后，详情页里的标题跟着变（以前停在旧名字）。</li>
-<li>千问办公没在运行时，详情页的对话标题照常显示；打开详情页不再重新扫描日志。</li>
+<li>豆包工作：重新登录后不用再点，usageBar 自己在半分钟左右恢复。以前登录完马上点「重试」「刷新」都没用，要等最多 10 分钟的下一轮自动刷新——豆包工作要过一会儿才把新登录存进本机，那一刻读到的还是过期那份。</li>
+<li>豆包工作登录失效时，那一行只留一条「豆包工作登录已失效 · 打开豆包工作」，不再同时显示「额度凭证已失效 · 重试」。登录失效期间点刷新一定会重新去读。</li>
 </ul>
 <hr>
 <p class="full-log"><a href="https://usagebar.cn/changelog.html">查看完整更新历史 →</a></p>
             ]]></description>
-            <title>0.3.49</title>
-            <pubDate>Mon, 07 Dec 2026 23:11:28 +0800</pubDate>
-            <sparkle:version>0.3.49</sparkle:version>
-            <sparkle:shortVersionString>0.3.49</sparkle:shortVersionString>
+            <title>0.3.50</title>
+            <pubDate>Tue, 08 Dec 2026 00:19:44 +0800</pubDate>
+            <sparkle:version>0.3.50</sparkle:version>
+            <sparkle:shortVersionString>0.3.50</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://usagebar.cn/dl/v0.3.49/usageBar.zip" length="3392202" type="application/octet-stream" sparkle:edSignature="z/ERgnYcUA2Y91HmmdarACUk6il4Ow8Yws3HcJRfSirctOBcEHGJ2euGdRdPskJCjovkL8EL2cwMiUbKTohWAQ=="/>
+            <enclosure url="https://usagebar.cn/dl/v0.3.50/usageBar.zip" length="3397920" type="application/octet-stream" sparkle:edSignature="eJ11H3hvEJQCPnd2u1VQvwQAWE3i+6LD3MkSzF0MU8Mq5tsNhv9khCOLZ/Cvga1n0LYW8d0RHDUcq4ge9/Z6Ag=="/>
         </item>
     </channel>
 </rss>
