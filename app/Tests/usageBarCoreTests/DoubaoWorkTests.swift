@@ -556,4 +556,38 @@ final class DoubaoWorkTests: XCTestCase {
             sqlite3_finalize(stmt)
         }
     }
+
+    // MARK: 登录失效期间盯 cookie 库（v0.3.50）
+
+    func testLoginWatchRereadsOnlyWhenCookieFileChanges() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var watch = DoubaoWorkLoginWatch(baseline: t0)
+        // 没变：那一版已经确认失效，不再去问服务器
+        XCTAssertFalse(watch.shouldReread(modifiedAt: t0, now: t0.addingTimeInterval(3)))
+        // 文件不在（卸载 / 读不到）：不重读
+        XCTAssertFalse(watch.shouldReread(modifiedAt: nil, now: t0.addingTimeInterval(6)))
+        // 豆包工作把新登录写进文件 → 重读一次
+        XCTAssertTrue(watch.shouldReread(modifiedAt: t0.addingTimeInterval(30), now: t0.addingTimeInterval(33)))
+        XCTAssertFalse(watch.shouldReread(modifiedAt: t0.addingTimeInterval(30), now: t0.addingTimeInterval(36)))
+    }
+
+    func testLoginWatchSpacesRereadsButDoesNotDropALaterChange() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var watch = DoubaoWorkLoginWatch(baseline: t0)
+        XCTAssertTrue(watch.shouldReread(modifiedAt: t0.addingTimeInterval(1), now: t0.addingTimeInterval(3)))
+        // 3 秒后又变：离上次重读不到 10 秒，先不读
+        XCTAssertFalse(watch.shouldReread(modifiedAt: t0.addingTimeInterval(5), now: t0.addingTimeInterval(6)))
+        // 过了间隔，之前那次变化照样触发，不会被漏掉
+        XCTAssertTrue(watch.shouldReread(modifiedAt: t0.addingTimeInterval(5), now: t0.addingTimeInterval(14)))
+    }
+
+    func testLoginWatchReadsCookieFileModificationTime() throws {
+        XCTAssertNil(DoubaoWorkLoginWatch.cookieModifiedAt(dataDirectory: directory))
+        let db = directory.appendingPathComponent("Default/Cookies")
+        try FileManager.default.createDirectory(at: db.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: db)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: db.path)
+        XCTAssertEqual(DoubaoWorkLoginWatch.cookieModifiedAt(dataDirectory: directory), stamp)
+    }
 }

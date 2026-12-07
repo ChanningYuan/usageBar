@@ -22,7 +22,11 @@ final class UsageViewModel: ObservableObject {
     /// 只失败一次多半下一轮就好了，提示了你也做不了什么（v0.3.49，spec 3.1）
     @Published private(set) var failureStreaks: [String: Int] = [:]
     /// 每个工具最近一次读取的失败原因，跨轮保留（`readStates` 每轮开头会重置），读成功清掉。豆包工作「登录已失效」靠它
-    @Published private(set) var lastFailures: [String: ScanFailure] = [:]
+    @Published private(set) var lastFailures: [String: ScanFailure] = [:] {
+        didSet { updateDoubaoLoginWatch() }
+    }
+    /// 豆包工作登录失效期间盯着它的 cookie 库，一变就重读（v0.3.50，见 `DoubaoWorkLoginWatch`）
+    private var doubaoLoginWatchTask: Task<Void, Never>?
     /// 本机装了 / 用过的工具（每轮刷新开头判一次）。决定「读取中…」行和「一个工具都没发现」空状态
     @Published private(set) var presentProviders: Set<String> = []
     static let stuckThreshold = 3
@@ -108,6 +112,26 @@ final class UsageViewModel: ObservableObject {
 
     /// 本机一个支持的工具都没发现、也没有任何历史（读完之后才判）
     var noToolDetected: Bool { !isRefreshing && lastRefreshAt != nil && presentProviders.isEmpty && !hasAnyUsage }
+
+    /// 登录失效就开始盯，恢复 / 关掉额度（失败原因被清）就停。每 3 秒只看一次文件修改时间
+    private func updateDoubaoLoginWatch() {
+        guard lastFailures["doubao-work"] == .notLoggedIn else {
+            doubaoLoginWatchTask?.cancel()
+            doubaoLoginWatchTask = nil
+            return
+        }
+        guard doubaoLoginWatchTask == nil, UsageRuntime.allowsNetwork else { return }
+        doubaoLoginWatchTask = Task { [weak self] in
+            var watch = DoubaoWorkLoginWatch(baseline: DoubaoWorkLoginWatch.cookieModifiedAt())
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, self != nil else { return }
+                if watch.shouldReread(modifiedAt: DoubaoWorkLoginWatch.cookieModifiedAt(), now: Date()) {
+                    await RateLimitCoordinator.refreshOne("doubao-work")
+                }
+            }
+        }
+    }
 
     /// 一次读取结束：更新连续失败次数与最近失败原因。断网、被叫停不算失败（断网时整台电脑都看得出来，提示给不出行动）
     private func noteReadOutcome(_ id: String, failure: ScanFailure?) {

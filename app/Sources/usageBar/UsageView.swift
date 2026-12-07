@@ -323,6 +323,12 @@ struct UsageRootView: View {
             && viewModel.lastFailures["doubao-work"] == .notLoggedIn
     }
 
+    /// 额度药丸只在「今日 tab + 已开启监测」时挂。豆包登录失效时不挂：药丸位那句「额度凭证已失效 · 重试」
+    /// 和下面的「登录已失效 打开豆包工作」说的是同一件事，没登录时重试也必然失败（v0.3.50）
+    private func showsPills(for pid: String) -> Bool {
+        viewModel.window == .today && quotaSettings.isEnabled(forProvider: pid) && !showsDoubaoLoginHint(for: pid)
+    }
+
     /// Claude Code 额度从没开过：今日这一行下面提示一次能看到什么（v0.3.49 新装默认只开 Codex）。
     /// 开过一次（走完引导）就不再提示，之后关掉也不提示。不为它单独挂出一行：Claude Code 今天有用量才显示
     private func showsClaudeQuotaHint(for pid: String) -> Bool {
@@ -381,7 +387,7 @@ struct UsageRootView: View {
     private var quotaPillsHeight: CGFloat {
         guard viewModel.window == .today else { return 0 }
         return displayedProviderIds.reduce(0) { height, pid in
-            guard quotaSettings.isEnabled(forProvider: pid), quotaStore.snapshot(for: pid) != nil else {
+            guard showsPills(for: pid), quotaStore.snapshot(for: pid) != nil else {
                 return height
             }
             return height + max(19, quotaPillHeights[pid] ?? 19) + 3
@@ -534,7 +540,7 @@ struct UsageRootView: View {
                             // 门禁由 provider 声明表决定（有 spec 才能 drill-in）；加详情页时漏改这里就是「点不进去」。
                             expandable: ProviderDetailRegistry.isDrillable(pid),
                             onExpand: { viewModel.openDetail(pid) },
-                            showsPills: viewModel.window == .today && quotaSettings.isEnabled(forProvider: pid),
+                            showsPills: showsPills(for: pid),
                             providerId: pid
                         )
                         if let hint = rowHint(for: pid) { hintRow(hint, provider: pid) }

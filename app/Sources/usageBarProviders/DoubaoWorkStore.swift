@@ -143,13 +143,15 @@ public actor DoubaoWorkStore {
     ///
     /// - `force`：用户主动动作（设置页开启 / 重试）——解除授权退避、跳过 30 秒节流。
     /// - 30 秒内的重复调用直接返回缓存（「打开弹层 + 主刷新」常常同时触发）。
+    /// - 上次是「登录已失效」就不节流（v0.3.50）：用户刚在豆包工作登录完回来点刷新，
+    ///   节流会把这次请求吞掉，显示的还是上一次的失败（12-07 实踩）。同时触发的两次仍由 `refreshInFlight` 拦住。
     @discardableResult
     public func refresh(now: Date = Date(), force: Bool = false) async -> DoubaoWorkSyncStatus {
         if let stopped = cancelledRefreshStatus() { return stopped }
         loadIfNeeded()
         if let stopped = cancelledRefreshStatus() { return stopped }
         if force { DoubaoWorkKeychainBackoff.clear() }
-        if !force, let lastRefreshAt, now.timeIntervalSince(lastRefreshAt) < 30 { return status() }
+        if !force, lastError != .loggedOut, let lastRefreshAt, now.timeIntervalSince(lastRefreshAt) < 30 { return status() }
         // actor 在网络 await 期间可重入：显式拦住并发刷新，别一轮发两组请求
         guard !refreshInFlight else { return status() }
         refreshInFlight = true
