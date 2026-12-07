@@ -5,27 +5,44 @@
         <item>
             <description><![CDATA[
 <style>a{color:#8a8a8e;text-decoration:none}a:hover{text-decoration:underline}hr{border:none;border-top:1px solid rgba(128,128,128,.28);margin:16px 0 12px}.full-log{font-size:.92em}</style>
-<h3>usageBar 0.3.48</h3>
+<h3>usageBar 0.3.49</h3>
+<p><b>新增</b></p>
+<ul>
+<li><b>第一次打开就看得到读到哪了</b>：还没读出数的工具先在列表里占一行「读取中…」，读完变成数字；底部写「第一次读取历史记录…（3/9）」。</li>
+<li><b>设置页「反馈问题」</b>：在底栏「在 GitHub 点个 Star」旁边。点了打开 GitHub 新建问题的页面，正文已经填好诊断（版本、系统、各工具的读取状态和错误类别；不含路径、账号、对话和精确用量），能看、能删改，点「Create」才会提交。</li>
+</ul>
+<p><b>改进</b></p>
+<ul>
+<li>出了问题的工具，在那一行下面直接说清楚，并给出一步能做的事：同一个工具连续 3 次读不到 →「去反馈」；豆包工作登录已失效 →「打开豆包工作」。只失败一次、断网时不提示，下次刷新自动重读。</li>
+<li>某个工具读取卡住（比如在等一个没人点的系统授权框）2 分钟没有进展，就先停下，不再挡住其他工具和之后的自动刷新。</li>
+<li>历史文件存不下、或者看不懂（比如用旧版 usageBar 打开了新版的历史）时，列表最上面说明原因，并且不会覆盖原文件。</li>
+<li>打开开机启动被系统拦下时，临时提示一句，并给出「打开系统设置 → 登录项」。</li>
+<li>今天没有用量、但以前有时，提示可以切到「累计」查看；一个支持的工具都没发现时，也有单独的说明。</li>
+<li>Claude Code 的额度从没开过时，今日那一行提示「开启后显示 5 小时 / 每周额度」。</li>
+<li>新安装默认只开 Codex 的账号额度读取（不弹授权框，也不改别的软件的配置）；已有用户的设置不变。</li>
+<li>读取中再按刷新或到了定时刷新，并进正在读的这一轮，不再把同一批文件读两遍；读到一半退出，下次只补没读完的部分。</li>
+</ul>
+<p><b>变更</b></p>
+<ul>
+<li><b>不再统计 Cursor</b>：设置页和主列表里都没有 Cursor 了。以前记下的 Cursor 用量保留在本机，不删除。</li>
+</ul>
 <p><b>修复</b></p>
 <ul>
-<li><b>Codex 详情页只剩最近几个对话</b>：Codex 桌面版 10 月中旬起会把旧对话的日志压缩保存，usageBar 以前读不了，详情页「按模型 / 按会话」只剩还没压缩的几个对话（主列表的总数不受影响）。现在能读压缩的日志，丢掉的明细会找回来；新装 usageBar 也能算到压缩前的历史。</li>
-<li>Codex 的明细改成和主列表存在一起：手动删掉对话文件、或 Codex 压缩旧日志之后，详情页照样保留，两边的数始终对得上；删掉原对话后，从它分叉出来的对话也不会再被多算。</li>
-<li>升级后第一次刷新要把压缩的旧日志读一遍（实测 1.46 GB 约 10 秒，后台进行），之后照常。</li>
-<li><b>Qoder IDE 关掉后主列表变成 0</b>：Qoder IDE 没在运行时，它的数据库按原来的方式打不开，主列表被清成 0、详情页却还有数。现在关着也能读；实在读不了时保留上次的数，不再清零。</li>
-<li><b>今日里冒出没在用的「千问办公」</b>：只打开过千问办公、没有提问时，不再挂「已开启统计，重启千问办公后开始记录」。「用过」改看真正发出去的提问——千问办公一启动就会写日志，以前只看日志有没有更新，打开一下就被当成用过。</li>
-<li><b>今日里冒出「豆包工作」，其实是在手机上问的</b>：豆包工作的积分是整个账号共用的，手机豆包 App、另一台电脑的消耗都算在里面。现在「今日」只在这台电脑今天用过豆包工作时才显示这一行（还没开启额度与积分时的「去开启」提示也一样）；本周 / 本月 / 累计照旧显示整个账号的积分。</li>
-<li>「这台电脑用过」读的是豆包工作保存在本机的对话记录，不联网、不需要授权：本机的任务对话直接算；普通聊天会在多台电脑之间同步，只有当时豆包工作正在这台电脑最前面才算。</li>
+<li>个别日志文件读不了、或者日志里有坏行时，只跳过那一处，其余照常统计；以前会让整个工具这一轮都不更新。</li>
+<li>Codex：某个对话文件这次读不了时，只保留它上次的数，其他对话照常更新；原对话读不了时，从它分叉出来的对话也保留上次的数，不会把复制进来的那段算成新用量。</li>
+<li>Codex 侧栏给对话改名后，详情页里的标题跟着变（以前停在旧名字）。</li>
+<li>千问办公没在运行时，详情页的对话标题照常显示；打开详情页不再重新扫描日志。</li>
 </ul>
 <hr>
 <p class="full-log"><a href="https://usagebar.cn/changelog.html">查看完整更新历史 →</a></p>
             ]]></description>
-            <title>0.3.48</title>
-            <pubDate>Mon, 19 Oct 2026 05:21:27 +0800</pubDate>
-            <sparkle:version>0.3.48</sparkle:version>
-            <sparkle:shortVersionString>0.3.48</sparkle:shortVersionString>
+            <title>0.3.49</title>
+            <pubDate>Mon, 07 Dec 2026 23:11:28 +0800</pubDate>
+            <sparkle:version>0.3.49</sparkle:version>
+            <sparkle:shortVersionString>0.3.49</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://usagebar.cn/dl/v0.3.48/usageBar.zip" length="3145027" type="application/octet-stream" sparkle:edSignature="viH8vsVAEvwrBwkkjnz+D9BFvNxk1tynpIgeMqNlkIzcBNo5SHdRC8QSyyaiBSMv1MCpDKlDhlHvjUFm/+iqAg=="/>
+            <enclosure url="https://usagebar.cn/dl/v0.3.49/usageBar.zip" length="3392202" type="application/octet-stream" sparkle:edSignature="z/ERgnYcUA2Y91HmmdarACUk6il4Ow8Yws3HcJRfSirctOBcEHGJ2euGdRdPskJCjovkL8EL2cwMiUbKTohWAQ=="/>
         </item>
     </channel>
 </rss>
