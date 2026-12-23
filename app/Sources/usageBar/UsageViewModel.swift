@@ -680,6 +680,7 @@ final class UsageViewModel: ObservableObject {
         }
         let computed = DailyAggregator.aggregate(
             allDailyRecords: allDaily,
+            details: entries.flatMap(\.details),
             providerIds: providerIds,
             weekStartMonday: TabSettings.shared.weekStartMonday,
             customRange: TabSettings.shared.customRange

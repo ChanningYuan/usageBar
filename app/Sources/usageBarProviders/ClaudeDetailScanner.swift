@@ -436,7 +436,7 @@ public actor ClaudeDetailScanner {
                 ?? m?.cwd.map { ($0 as NSString).lastPathComponent }
                 ?? "(无标题会话)"
             return SessionDetailRecord(sessionId: sid, title: title,
-                                       subtitle: String(sid.prefix(8)),
+                                       subtitle: SessionShortID.make(sid),
                                        lastActivity: m?.lastActivity ?? .distantPast,
                                        tokens: tb, cost: sessionCost[sid] ?? 0)
         }.sorted { $0.tokens.total > $1.tokens.total }

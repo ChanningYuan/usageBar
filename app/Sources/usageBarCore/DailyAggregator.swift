@@ -34,9 +34,11 @@ public enum DailyAggregator {
     /// - Parameters:
     ///   - allDailyRecords: 5 个 provider 平铺的所有 [FileDailyRecord]
     ///   - providerIds: 要包含的 provider id 列表（即使没数据也产出 0 token 记录，保证 UI 5 行不漏）
+    ///   - details: 明细账本，只用来取每天的输出 token（命中率的分母要去掉输出）；token 总数仍以日记录为准
     ///   - now: 计算窗口的当前时间（测试可注入）
     public static func aggregate(
         allDailyRecords: [FileDailyRecord],
+        details: [FileDetailRecord] = [],
         providerIds: [String],
         weekStartMonday: Bool = true,
         customRange: ClosedRange<Date>? = nil,
@@ -60,34 +62,40 @@ public enum DailyAggregator {
             cachedByProviderDate[r.provider, default: [:]][r.date, default: 0] += r.cachedToken
         }
 
+        var outputByProviderDate: [String: [String: Int]] = [:]
+        for d in details { outputByProviderDate[d.provider, default: [:]][d.date, default: 0] += d.output }
+
         var out: [StatRecord] = []
         for pid in providerIds {
             let dailyMap = sumByProviderDate[pid] ?? [:]
             let cachedMap = cachedByProviderDate[pid] ?? [:]
+            let outputMap = outputByProviderDate[pid] ?? [:]
             var todayTotal = 0, yestTotal = 0, weekTotal = 0, last7Total = 0, monthTotal = 0, last30Total = 0, allTotal = 0, customTotal = 0
             var todayCached = 0, yestCached = 0, weekCached = 0, last7Cached = 0, monthCached = 0, last30Cached = 0, allCached = 0, customCached = 0
+            var todayOut = 0, yestOut = 0, weekOut = 0, last7Out = 0, monthOut = 0, last30Out = 0, allOut = 0, customOut = 0
             for (date, token) in dailyMap {
                 let c = cachedMap[date] ?? 0
-                allTotal += token; allCached += c
-                if date == today { todayTotal += token; todayCached += c }
-                if date == yesterday { yestTotal += token; yestCached += c }
-                if date >= weekStart { weekTotal += token; weekCached += c }
-                if date >= day7 { last7Total += token; last7Cached += c }
-                if date >= monthStart { monthTotal += token; monthCached += c }
-                if date >= day30 { last30Total += token; last30Cached += c }
+                let o = max(0, min(outputMap[date] ?? 0, token - c))   // 输出 ≤ 非缓存部分
+                allTotal += token; allCached += c; allOut += o
+                if date == today { todayTotal += token; todayCached += c; todayOut += o }
+                if date == yesterday { yestTotal += token; yestCached += c; yestOut += o }
+                if date >= weekStart { weekTotal += token; weekCached += c; weekOut += o }
+                if date >= day7 { last7Total += token; last7Cached += c; last7Out += o }
+                if date >= monthStart { monthTotal += token; monthCached += c; monthOut += o }
+                if date >= day30 { last30Total += token; last30Cached += c; last30Out += o }
                 if let lo = customLoStr, let hi = customHiStr, date >= lo, date <= hi {
-                    customTotal += token; customCached += c
+                    customTotal += token; customCached += c; customOut += o
                 }
             }
-            out.append(StatRecord(provider: pid, time: "today", token: todayTotal, cachedToken: todayCached))
-            out.append(StatRecord(provider: pid, time: "yesterday", token: yestTotal, cachedToken: yestCached))
-            out.append(StatRecord(provider: pid, time: "thisWeek", token: weekTotal, cachedToken: weekCached))
-            out.append(StatRecord(provider: pid, time: "last7Days", token: last7Total, cachedToken: last7Cached))
-            out.append(StatRecord(provider: pid, time: "thisMonth", token: monthTotal, cachedToken: monthCached))
-            out.append(StatRecord(provider: pid, time: "last30Days", token: last30Total, cachedToken: last30Cached))
-            out.append(StatRecord(provider: pid, time: "all", token: allTotal, cachedToken: allCached))
+            out.append(StatRecord(provider: pid, time: "today", token: todayTotal, cachedToken: todayCached, outputToken: todayOut))
+            out.append(StatRecord(provider: pid, time: "yesterday", token: yestTotal, cachedToken: yestCached, outputToken: yestOut))
+            out.append(StatRecord(provider: pid, time: "thisWeek", token: weekTotal, cachedToken: weekCached, outputToken: weekOut))
+            out.append(StatRecord(provider: pid, time: "last7Days", token: last7Total, cachedToken: last7Cached, outputToken: last7Out))
+            out.append(StatRecord(provider: pid, time: "thisMonth", token: monthTotal, cachedToken: monthCached, outputToken: monthOut))
+            out.append(StatRecord(provider: pid, time: "last30Days", token: last30Total, cachedToken: last30Cached, outputToken: last30Out))
+            out.append(StatRecord(provider: pid, time: "all", token: allTotal, cachedToken: allCached, outputToken: allOut))
             if customRange != nil {
-                out.append(StatRecord(provider: pid, time: "custom", token: customTotal, cachedToken: customCached))
+                out.append(StatRecord(provider: pid, time: "custom", token: customTotal, cachedToken: customCached, outputToken: customOut))
             }
         }
         return out

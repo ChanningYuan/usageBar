@@ -16,9 +16,10 @@ import usageBarCore
 ///   4. Codex(独立)
 ///   5. WorkBuddy(独立,读 ~/.workbuddy/projects/.../*.jsonl 的 providerData.rawUsage)
 ///   6. OpenCode
+///   7. DeepSeek Harness(dsh,读 ~/.dsh/sessions 的压缩日志)→ Antigravity(反重力,读 ~/.gemini 下的对话库),v0.3.51 加
 ///
 /// ⚠️ **v0.3.33 下架了 4 个 provider**：QoderWork / 悟空(由千问办公替代)、
-/// OpenClaw / Hermes Agent(本机未使用)。v0.3.45 加豆包工作。v0.3.49 下架 Cursor(用量只能联网拿),当前 9 个实例。
+/// OpenClaw / Hermes Agent(本机未使用)。v0.3.45 加豆包工作。v0.3.49 下架 Cursor(用量只能联网拿)。v0.3.51 加 dsh 与反重力,当前 11 个实例。
 /// 下架 = 从本列表摘掉 + 删 provider 实现 + 清 UsageView 元信息/图标分支 + 清详情声明表；
 /// 历史数据随 schemaVersion 9 的重扫一并清出,不留置灰行。
 /// ⚠️ Cursor(v0.3.49)没有 bump schemaVersion:它的历史条目留在账本里不删,只是不再有 provider 读它、列表不显示。
@@ -40,6 +41,8 @@ public enum UsageBarProviders {
             CodexProvider(),
             WorkBuddyProvider(),
             OpenCodeProvider(),
+            DshProvider(),
+            AntigravityProvider(),
         ]
 
         ProviderRegistry.register(providers)

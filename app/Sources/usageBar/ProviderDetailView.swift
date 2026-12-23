@@ -597,13 +597,10 @@ struct ProviderDetailView: View {
                 )
             }
             Spacer()
-            CacheRing(ratio: spec.hasTokens ? ringRate(d.tokens) : nil,
+            CacheRing(ratio: spec.hasTokens ? d.tokens.hitRate : nil,
                       accent: accent, track: pal.track, text: pal.text, sub: pal.text3)
         }
     }
-
-    /// 缓存命中率口径由声明表给（`.ofTotal` Claude 系 / `.ofInput` Codex 系）。
-    private func ringRate(_ t: TokenBreakdown) -> Double { spec.ring.rate(t) }
 
     /// Hero 副行金额段。各来源使用自己的计量口径。
     private func heroCostLabel(_ detail: ProviderDetail) -> String {
@@ -620,7 +617,11 @@ struct ProviderDetailView: View {
         case .recordedCredits:
             return detail.credits?.label ?? "积分未知"
         case .equivalentUSD:
-            return "≈ \(fmtDollar(c))"
+            switch priceCoverage(detail.tokens, detail.unpricedTokens) {
+            case .none: return "无价目"
+            case .partial: return "≥ \(fmtDollar(c)) · 部分模型无价目"
+            case .full: return "≈ \(fmtDollar(c))"
+            }
         case .credits:
             // 数据自带的内部积分（WorkBuddy），不查价目表
             let n = c >= 100 ? String(format: "%.0f", c)
@@ -706,14 +707,14 @@ struct ProviderDetailView: View {
         case .tile(let kind):
             MetricTile(
                 icon: kind.icon, label: kind.tileLabel,
-                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind.cost(d.models)),
+                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind.cost(d.models), kind.value(d.tokens)),
                 accent: accent, accentBg: accentBg, pal: pal)
         case .parent(let kind, let child):
             ParentTile(
                 icon: kind.icon, label: kind.tileLabel,
-                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind.cost(d.models)),
+                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind.cost(d.models), kind.value(d.tokens)),
                 childLabel: child.childLabel,
-                childValue: fmtTok(child.value(d.tokens)), childCost: metricCost(child.cost(d.models)),
+                childValue: fmtTok(child.value(d.tokens)), childCost: metricCost(child.cost(d.models), child.value(d.tokens)),
                 accent: accent, accentBg: accentBg, pal: pal)
         }
     }
@@ -736,10 +737,7 @@ struct ProviderDetailView: View {
                     .foregroundStyle(pal.text2)
                     .frame(width: 56, alignment: .trailing)
                 hitPill(source.hitRate)
-                Text(fmtCost(source.cost))
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(pal.text)
-                    .frame(width: 46, alignment: .trailing)
+                rowCost(fmtCost(source.cost), size: 11, tokens: source.tokens, unpriced: source.unpricedTokens)
             }
         }
     }
@@ -832,7 +830,7 @@ struct ProviderDetailView: View {
                 recordedCreditLabel(m.credits)
             } else if spec.costUnit != .creditsTotalOnly,
                m.cost == 0, m.tokens.total > 0,
-               UnifiedPricing.hasNoPricing(for: m.modelId) {
+               spec.costUnit == .equivalentUSD || UnifiedPricing.hasNoPricing(for: m.modelId) {
                 // 内置+远程价目都没有的模型：给反馈入口（预填 issue），感知长尾缺价
                 Button(action: { openPricingIssue(model: m.modelId) }) {
                     Text("无价目")
@@ -969,7 +967,9 @@ struct ProviderDetailView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(s.title).font(.system(size: 11)).foregroundStyle(pal.text).lineLimit(1).truncationMode(.tail)
                 HStack(spacing: 4) {
-                    Text(s.subtitle).font(.system(size: 9, design: .monospaced)).foregroundStyle(pal.text3)
+                    let shortID = Text(s.subtitle).font(.system(size: 9, design: .monospaced)).foregroundStyle(pal.text3)
+                    // 副标题是短 ID 时，悬停看完整的（豆包工作等换成了说明文字，不挂）
+                    if s.sessionId.hasSuffix(s.subtitle) { shortID.help("会话 ID：\(s.sessionId)") } else { shortID }
                     if sortByTime {
                         Text("· \(s.lastActivity, format: .relative(presentation: .named, unitsStyle: .narrow))")
                             .font(.system(size: 9)).foregroundStyle(pal.text3)
@@ -983,17 +983,12 @@ struct ProviderDetailView: View {
                 .frame(width: 56, alignment: .trailing)
             // v0.3.22 新增：会话也显示缓存命中率。数据现成（tokens 就是 5 列拆分），
             // 一眼看出哪个会话吃缓存、哪个在烧新 token。
-            // ⚠️ 用 `tokens.hitRate`（cached/total）而非 `ringRate` —— 与紧邻的「按模型」行
-            // （`m.hitRate`）**同口径**，避免同一页两个药丸算法不同。
-            // （Codex 的 Hero 环用的是另一套 cached/输入，是重构前就有的口径分歧，本版不动。）
+            // 与 Hero 环、「按模型」行同一口径（`TokenBreakdown.hitRate`，缓存读 / 全部输入）。
             if spec.hasTokens { hitPill(s.tokens.hitRate) } else { noTokenPill }
             if spec.costUnit == .recordedCredits {
                 recordedCreditLabel(s.credits)
             } else {
-                Text(sessionCost(s.cost))
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(pal.text)
-                .frame(width: 46, alignment: .trailing)
+                rowCost(sessionCost(s.cost), size: 10.5, tokens: s.tokens, unpriced: s.unpricedTokens)
             }
         }
     }
@@ -1060,10 +1055,43 @@ struct ProviderDetailView: View {
         }
     }
 
+    /// 金额覆盖了多少用量（v0.3.51）。查不到价目时写「$0」会被读成免费。
+    private enum PriceCoverage { case full, partial, none }
+
+    private func priceCoverage(_ tokens: TokenBreakdown, _ unpriced: Int) -> PriceCoverage {
+        guard spec.costUnit == .equivalentUSD, unpriced > 0 else { return .full }
+        return unpriced >= tokens.total ? .none : .partial
+    }
+
+    /// 「按来源」「按会话」行尾的金额：全都没价目写「无价目」；部分没有写「≥」，悬停说明。
+    @ViewBuilder
+    private func rowCost(_ label: String, size: CGFloat, tokens: TokenBreakdown, unpriced: Int) -> some View {
+        switch priceCoverage(tokens, unpriced) {
+        case .none:
+            Text("无价目").font(.system(size: 9)).foregroundStyle(pal.text3)
+                .frame(width: 46, alignment: .trailing)
+                .help("用到的模型都没有价目，不代表花费为 0")
+        case .partial:
+            costText(label.replacingOccurrences(of: "≈", with: "≥"), size: size)
+                .help("部分模型没有价目，这里只算了有价目的")
+        case .full:
+            costText(label, size: size)
+        }
+    }
+
+    private func costText(_ label: String, size: CGFloat) -> some View {
+        Text(label)
+            .font(.system(size: size, weight: .semibold, design: .monospaced))
+            .foregroundStyle(pal.text)
+            .frame(width: 46, alignment: .trailing)
+    }
+
     /// 指标区格子里的金额。`.credits` 档下**必须是 `—`**：
     /// credit 是整条消息的一个标量，**拆不到「净输入/输出/缓存读/缓存写」四列**
     /// （等效美元能拆，是因为每列各有单价）。硬按四列摊会是编造。
-    private func metricCost(_ c: Double) -> String {
+    /// 有用量、金额却是 0 = 用到的模型都没有价目，同样写 `—`，不写「$0」。
+    private func metricCost(_ c: Double, _ tokens: Int) -> String {
+        if spec.costUnit == .equivalentUSD, c == 0, tokens > 0 { return "—" }
         switch spec.costUnit {
         case .credits, .creditsTotalOnly, .recordedCredits, .itemizedCredits: return "—"
         default: return fmtCost(c)

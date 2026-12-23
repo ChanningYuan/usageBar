@@ -22,6 +22,7 @@ public enum UsageRuntime {
                 isolatedBuild: Bundle.main.object(forInfoDictionaryKey: "UsageBarIsolatedBuild") as? Bool == true,
                 embeddedTestRoot: Bundle.main.object(forInfoDictionaryKey: "UsageBarTestRoot") as? String,
                 embeddedSourceHome: Bundle.main.object(forInfoDictionaryKey: "UsageBarSourceHome") as? String,
+                embeddedAllowNetwork: Bundle.main.object(forInfoDictionaryKey: "UsageBarAllowNetwork") as? Bool == true,
                 bundleIdentifier: Bundle.main.bundleIdentifier,
                 isApplicationBundle: Bundle.main.bundlePath.hasSuffix(".app"),
                 productionHome: FileManager.default.homeDirectoryForCurrentUser,
@@ -34,11 +35,12 @@ public enum UsageRuntime {
 
     static func resolve(environment: [String: String], isolatedBuild: Bool,
                         embeddedTestRoot: String? = nil, embeddedSourceHome: String? = nil,
+                        embeddedAllowNetwork: Bool = false,
                         bundleIdentifier: String? = nil, isApplicationBundle: Bool = false,
                         productionHome: URL, productionState: URL) throws -> Configuration {
         // Embedded paths are accepted only in an explicitly isolated, independently identified .app.
         // A production app with stray test keys must fail, never quietly use or ignore them.
-        if isolatedBuild || embeddedTestRoot != nil || embeddedSourceHome != nil {
+        if isolatedBuild || embeddedTestRoot != nil || embeddedSourceHome != nil || embeddedAllowNetwork {
             guard isolatedBuild, isApplicationBundle,
                   let bundleIdentifier, !bundleIdentifier.isEmpty,
                   bundleIdentifier != "com.yuanchenyu.usageBar" else {
@@ -68,7 +70,10 @@ public enum UsageRuntime {
             throw ConfigurationError.invalidTestRoot
         }
         let source: URL
-        if let rawSource = sourceHome {
+        if sourceHome == "~" {
+            // 发给别的电脑验收的测试包：打包时不知道对方的用户名，写 "~" = 运行这台机器的用户目录（只读）
+            source = productionHome
+        } else if let rawSource = sourceHome {
             guard !rawSource.isEmpty, rawSource.hasPrefix("/") else { throw ConfigurationError.invalidSourceHome }
             source = URL(fileURLWithPath: rawSource, isDirectory: true).standardizedFileURL
         } else {
@@ -78,7 +83,7 @@ public enum UsageRuntime {
         let hash = root.path.utf8.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
         return Configuration(testRoot: root, stateDirectory: state, sourceHomeDirectory: source,
                              defaultsSuiteName: "com.yuanchenyu.usageBar.test." + String(hash, radix: 16),
-                             allowsNetwork: environment["USAGEBAR_ALLOW_NETWORK"] == "1")
+                             allowsNetwork: embeddedAllowNetwork || environment["USAGEBAR_ALLOW_NETWORK"] == "1")
     }
 
     public static var isIsolated: Bool { configuration.testRoot != nil }

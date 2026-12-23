@@ -5,7 +5,8 @@ import XCTest
 /// v0.3.49：「反馈问题」预填的 issue 正文、解析结果清理。
 final class FeedbackAndCheckpointTests: XCTestCase {
     private func states() -> [ProviderReadState] {
-        ["claude-code", "cowork", "qoder-cli", "qoder-ide", "qwen-work", "doubao-work", "codex", "workbuddy", "opencode"]
+        ["claude-code", "cowork", "qoder-cli", "qoder-ide", "qwen-work", "doubao-work", "codex", "workbuddy", "opencode",
+         "dsh", "antigravity"]
             .map { id in
                 var state = ProviderReadState(id: id, outcome: .failed, startedAt: Date(timeIntervalSinceNow: -12))
                 state.failure = .readFailed
@@ -20,7 +21,7 @@ final class FeedbackAndCheckpointTests: XCTestCase {
         XCTAssertTrue(body.contains("focus: workbuddy"))
         XCTAssertTrue(body.contains("history: saveFailed"))
         let url = try XCTUnwrap(FeedbackLink.newIssueURL(body: body))
-        XCTAssertTrue(url.absoluteString.hasPrefix(FeedbackLink.newIssue + "?body="), "nine tools must still fit")
+        XCTAssertTrue(url.absoluteString.hasPrefix(FeedbackLink.newIssue + "?body="), "eleven tools must still fit")
         XCTAssertLessThanOrEqual(url.absoluteString.utf8.count, FeedbackLink.maximumURLLength)
     }
 

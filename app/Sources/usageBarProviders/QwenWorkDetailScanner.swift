@@ -149,7 +149,7 @@ public actor QwenWorkDetailScanner {
             let context = contexts[sessionId]
             sessions.append(SessionDetailRecord(sessionId: sessionId,
                 title: context.map { $0.title.isEmpty ? "(无标题会话)" : $0.title } ?? "(无标题会话)",
-                subtitle: String(sessionId.prefix(8)), lastActivity: context?.lastActivity ?? .distantPast,
+                subtitle: SessionShortID.make(sessionId), lastActivity: context?.lastActivity ?? .distantPast,
                 tokens: TokenBreakdown(), cost: amount))
         }
         sessions.sort { ($0.tokens.total, $0.cost) > ($1.tokens.total, $1.cost) }
@@ -337,7 +337,7 @@ public actor QwenWorkDetailScanner {
             return SessionDetailRecord(
                 sessionId: sessionId,
                 title: meta?.resolvedTitle ?? "(无标题会话)",
-                subtitle: String(sessionId.prefix(8)),
+                subtitle: SessionShortID.make(sessionId),
                 lastActivity: max(value?.last ?? .distantPast, meta?.lastActivity ?? .distantPast),
                 tokens: value?.tokens ?? TokenBreakdown(),
                 cost: creditsBySession[sessionId] ?? 0

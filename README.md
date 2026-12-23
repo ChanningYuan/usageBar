@@ -41,6 +41,8 @@
 | OpenClaw | 本地（mtime 增量） | 社区个人 AI Agent |
 | Hermes | `~/.hermes/state.db` | Hermes Agent（NousResearch），SQLite |
 | OpenCode | `$XDG_DATA_HOME/opencode/opencode.db`（默认 `~/.local/share/opencode/`） | SQLite（WAL 模式）直读 |
+| DeepSeek Harness（dsh） | `$DSH_HOME/sessions/**/session*.jsonl[.zstd]`（默认 `~/.dsh/`） | zstd 压缩日志直读；同一会话新旧几代文件只算最新一代，分叉会话抄来的历史不重复计 |
+| Antigravity（反重力） | `~/.gemini/antigravity*/conversations/*.db` | 桌面版与 `agy` 命令行；SQLite 直读，不碰 Google 登录。额度可选：运行官方命令 `agy usage --json`（agy ≥ 1.5.22） |
 
 > 🥇 标记的三行 = **Qoder 全家桶**：CLI、Work、IDE 三条线全部覆盖，目前 GitHub 上仅此一家做到全部可计量。
 >

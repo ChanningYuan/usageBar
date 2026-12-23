@@ -29,6 +29,22 @@ public enum UnifiedPricing {
     static let aliases: [String: String] = [
         "codex-auto-review": "gpt-5.3-codex",
         "claude-mythos-5": "claude-fable-5",
+        // 反重力日志里的机器名（v0.3.51）。对照表来自 tokscale 对真实数据库的核对，不是官方文档
+        "gemini-pro-default": "gemini-3.1-pro-preview",
+        "gemini-pro-agent": "gemini-3.1-pro-preview",
+        "gemini-3.1-pro": "gemini-3.1-pro-preview",
+        "gemini-3.1-pro-high": "gemini-3.1-pro-preview",
+        "gemini-3.1-pro-low": "gemini-3.1-pro-preview",
+        "gemini-3-flash-agent": "gemini-3.5-flash",
+        "gemini-3-flash-a": "gemini-3.5-flash",
+        "gemini-3-flash-b": "gemini-3.5-flash",
+        "gemini-3-flash": "gemini-3-flash-preview",
+        "gemini-3-flash-c": "gemini-3-flash-preview",
+        "gemini-flash-worker-agy": "gemini-4-hydrogen",
+        "gemini-pro-orchestrator": "gemini-4-carbon",
+        "gemini-pro-orchestrator-neon": "gemini-4-neon",
+        "gemini-pro-orchestrator-argon": "gemini-4-argon",
+        "gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
     ]
 
     /// **通用名 / 厂商打码名黑名单：一律不查表，直接判无价目。**
@@ -48,11 +64,14 @@ public enum UnifiedPricing {
     /// 会被按一个毫不相干的服务的价格算钱，**从"错成 $0"变成"错成一个有模有样的数字"，更危险**。
     /// 通用名撞名是结构性的，只能在入口拦掉。
     static let genericAliases: Set<String> = [
-        "auto",
+        "auto", "gemini-default",
         "ultimate", "efficient", "lite", "performance",
         "qmodel", "qmodel_latest", "qwork-auto", "qwork-advanced",
         "dmodel", "dmodel_latest", "kmodel", "gm51model", "cmodel",
     ]
+
+    /// 别名换成真身；不是别名原样返回
+    public static func canonicalId(_ modelId: String) -> String { aliases[modelId.lowercased()] ?? modelId }
 
     public static func inputRate(for modelId: String, provider: String? = nil) -> Double {
         (rate(modelId, provider)?.input ?? 0) / 1_000_000

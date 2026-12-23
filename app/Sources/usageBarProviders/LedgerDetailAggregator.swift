@@ -38,6 +38,10 @@ public enum LedgerDetailAggregator {
 
         var hero = TokenBreakdown()
         var heroCost = 0.0
+        // 查不到价目的 token：金额里没有它们，界面据此写「无价目」而不是「$0」（v0.3.51）
+        var unpriced = 0
+        var sourceUnpriced: [ClaudeSource: Int] = [:]
+        var sessionUnpriced: [String: Int] = [:]
         var bySource: [ClaudeSource: TokenBreakdown] = [:]
         var sourceCost: [ClaudeSource: Double] = [:]
         var byModel: [String: TokenBreakdown] = [:]
@@ -56,7 +60,10 @@ public enum LedgerDetailAggregator {
             // ② 模型名查得到价 → 按价目表算等效美元；③ 打码模型名 → 无价目，恒 0。
             let c = d.nativeCost ?? (costUnavailable ? 0 : UnifiedPricing.cost(tb, modelId: d.model))
 
-            hero.add(tb); heroCost += c
+            // 真免费的模型不存在：有用量、算出来是 0，就是没有价目（同 `UnifiedPricing.hasNoPricing` 的判断）
+            let missing = d.nativeCost == nil && c == 0 ? tb.total : 0
+
+            hero.add(tb); heroCost += c; unpriced += missing
             byModel[d.model, default: TokenBreakdown()].add(tb)
             modelCost[d.model, default: 0] += c
             if let t = d.timing { modelTiming[d.model, default: GenerationTiming()].add(t) }
@@ -64,12 +71,14 @@ public enum LedgerDetailAggregator {
             if let raw = d.source, let src = ClaudeSource(rawValue: raw) {
                 bySource[src, default: TokenBreakdown()].add(tb)
                 sourceCost[src, default: 0] += c
+                sourceUnpriced[src, default: 0] += missing
             }
 
             // sessionId 为空表示该 provider 无会话概念（Cursor 等）→ 不进「按会话」
             guard !d.sessionId.isEmpty else { continue }
             bySession[d.sessionId, default: TokenBreakdown()].add(tb)
             sessionCost[d.sessionId, default: 0] += c
+            sessionUnpriced[d.sessionId, default: 0] += missing
             let prev = sessionLastActivity[d.sessionId] ?? .distantPast
             sessionLastActivity[d.sessionId] = max(prev, d.lastActivity)
             // 标题取「活动时间最新」那条——会话改名后以最后一次为准
@@ -80,7 +89,8 @@ public enum LedgerDetailAggregator {
 
         let sources = ClaudeSource.allCases.compactMap { source -> SourceDetailRecord? in
             guard let tb = bySource[source], tb.total > 0 else { return nil }
-            return SourceDetailRecord(source: source, tokens: tb, cost: sourceCost[source] ?? 0)
+            return SourceDetailRecord(source: source, tokens: tb, cost: sourceCost[source] ?? 0,
+                                      unpricedTokens: sourceUnpriced[source] ?? 0)
         }
 
         // token 相同再按金额排（v0.3.45）：豆包工作这类只有积分、token 恒 0 的来源，
@@ -90,16 +100,18 @@ public enum LedgerDetailAggregator {
                               timing: modelTiming[mid].flatMap { $0.millis > 0 ? $0 : nil })
         }.sorted { ($0.tokens.total, $0.cost) > ($1.tokens.total, $1.cost) }
 
+        let shortIDs = SessionShortID.make(all: bySession.keys)
         let sessions = bySession.map { (sid, tb) -> SessionDetailRecord in
             SessionDetailRecord(sessionId: sid,
                                 title: sessionTitle[sid]?.title ?? "(无标题会话)",
-                                subtitle: String(sid.prefix(8)),
+                                subtitle: shortIDs[sid] ?? sid,
                                 lastActivity: sessionLastActivity[sid] ?? .distantPast,
-                                tokens: tb, cost: sessionCost[sid] ?? 0)
+                                tokens: tb, cost: sessionCost[sid] ?? 0,
+                                unpricedTokens: sessionUnpriced[sid] ?? 0)
         }.sorted { ($0.tokens.total, $0.cost) > ($1.tokens.total, $1.cost) }
 
         return ProviderDetail(providerId: providerId, windowId: window.id,
                               tokens: hero, cost: heroCost, sources: sources,
-                              models: models, sessions: sessions)
+                              models: models, sessions: sessions, unpricedTokens: unpriced)
     }
 }

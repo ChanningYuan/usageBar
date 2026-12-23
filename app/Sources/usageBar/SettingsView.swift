@@ -478,6 +478,8 @@ struct SettingsView: View {
               desc: "读取本机豆包工作的登录信息（开启时弹一次「DoubaoWork Safe Storage」钥匙串授权），联网查额度（当前时段 / 近 7 天）与逐条积分消耗明细。只读 doubao.com 的登录 cookie，不外传。豆包工作没有 token 数据，主列表数字位显示「—」，积分在详情页。"),
         .init(id: "workbuddy", icon: "workbuddy", name: "WorkBuddy",
               desc: "读本机明文登录文件（零钥匙串授权）并请求 codebuddy.cn，拿信用点余额。"),
+        .init(id: "antigravity", icon: "antigravity", name: "Antigravity",
+              desc: "运行官方命令 agy usage 查额度（登录由 agy 自己管，usageBar 不碰 Google 账号）。需要装 agy 命令行 1.5.22 或更新版本，并先在终端里登录过一次；只装了桌面版的查不到额度，用量统计不受影响。"),
     ]
 
     private func quotaRow(id: String, iconProvider: String, name: String, desc: String) -> some View {

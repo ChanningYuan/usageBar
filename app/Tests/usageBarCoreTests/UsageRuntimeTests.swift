@@ -14,9 +14,10 @@ final class UsageRuntimeTests: XCTestCase {
 
     private func embedded(root: String?, source: String? = nil, environment: [String: String] = [:],
                           isolatedBuild: Bool = true, identifier: String? = "com.yuanchenyu.usageBar.testing",
-                          isApp: Bool = true) throws -> UsageRuntime.Configuration {
+                          isApp: Bool = true, allowNetwork: Bool = false) throws -> UsageRuntime.Configuration {
         try UsageRuntime.resolve(environment: environment, isolatedBuild: isolatedBuild,
                                  embeddedTestRoot: root, embeddedSourceHome: source,
+                                 embeddedAllowNetwork: allowNetwork,
                                  bundleIdentifier: identifier, isApplicationBundle: isApp,
                                  productionHome: home, productionState: productionState)
     }
@@ -50,6 +51,17 @@ final class UsageRuntimeTests: XCTestCase {
     func testEmbeddedSourceDefaultsToSyntheticHome() throws {
         let config = try embedded(root: "/private/tmp/usagebar-runtime-embedded")
         XCTAssertEqual(config.sourceHomeDirectory.path, "/private/tmp/usagebar-runtime-embedded/sources")
+    }
+
+    /// 发给别的电脑验收的包：不知道对方用户名，用 "~" 指运行者的用户目录；联网也只能写进包里
+    func testPortableTestAppReadsTheRunningUsersHomeAndMayUseNetwork() throws {
+        let root = "/private/tmp/usagebar-runtime-embedded"
+        let config = try embedded(root: root, source: "~", allowNetwork: true)
+        XCTAssertEqual(config.sourceHomeDirectory, home)
+        XCTAssertEqual(config.stateDirectory.path, root + "/state")
+        XCTAssertTrue(config.allowsNetwork)
+        XCTAssertThrowsError(try embedded(root: nil, isolatedBuild: false, allowNetwork: true))
+        XCTAssertThrowsError(try embedded(root: root, source: "~/x"))
     }
 
     func testEmbeddedPathsRequireAnIndependentIsolatedApp() {

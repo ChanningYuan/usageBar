@@ -25,13 +25,18 @@ public enum JSONLReader {
     /// `Data` 拷贝 + JSON 解析——日志里 99% 是与计量无关的内容行，全量解析是首扫慢的主因之一。
     /// ⚠️ 判据必须满足「目标行必然包含该子串」：只允许误放行（内容里恰好含关键字 → 多解析一行，
     /// 由回调里的结构 guard 兜住，不影响口径），**绝不允许漏掉目标行**。对拍单测锁此不变量。
+    ///
+    /// `toleratesTruncatedTail`：压缩文件最后一帧没写完时不算失败，前面完整的行照常交出（末尾半行静默跳过，
+    /// 与未压缩文件一致）。给「一边用一边往压缩文件后面追加」的工具用（dsh）；Codex 是整份一次压完的，
+    /// 没写完说明正在压，这次不该读，保持默认 false。数据本身坏了（解压报错）两种情况都算失败。
     public static func forEachLine(
         at url: URL,
         lineNeedle: String? = nil,
+        toleratesTruncatedTail: Bool = false,
         body: (_ obj: [String: Any]) throws -> Void
     ) throws {
         let needle: [UInt8] = lineNeedle.map { Array($0.utf8) } ?? []
-        try forEachLineBytes(at: url) { line, unterminated in
+        try forEachLineBytes(at: url, toleratesTruncatedTail: toleratesTruncatedTail) { line, unterminated in
             guard needle.isEmpty || (line.count >= needle.count && needle.withUnsafeBytes { np in
                 memmem(line.baseAddress!, line.count, np.baseAddress!, needle.count) != nil
             }) else { return }
@@ -53,15 +58,17 @@ public enum JSONLReader {
     /// `unterminated`：这是文件末尾、后面没有换行的那一段（可能是工具还没写完的半行）。
     private static func forEachLineBytes(
         at url: URL,
+        toleratesTruncatedTail: Bool = false,
         body: (_ line: UnsafeRawBufferPointer, _ unterminated: Bool) throws -> Void
     ) throws {
         try ScanContext.checkCancellation()
         let context = ScanContext.current
         context?.beginFile()
         do {
-        if url.pathExtension == "zst" {
+        if ["zst", "zstd"].contains(url.pathExtension) {
             context?.setStage(.parsing)
-            try forEachZstdLineBytes(at: url, context: context, body: body)
+            try forEachZstdLineBytes(at: url, context: context, toleratesTruncatedTail: toleratesTruncatedTail,
+                                     body: body)
         } else {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         context?.setStage(.parsing)
@@ -112,7 +119,8 @@ public enum JSONLReader {
     /// 压缩后 474 MB、解压后 1.46 GB）。边解压边按行交出，不把整份解压结果放进内存；
     /// 预筛 / 解析 / 回调与未压缩文件完全一致（v0.3.48）。进度按读过的压缩字节算，与发现阶段的文件大小同一口径。
     private static func forEachZstdLineBytes(
-        at url: URL, context: ScanContext?, body: (_ line: UnsafeRawBufferPointer, _ unterminated: Bool) throws -> Void
+        at url: URL, context: ScanContext?, toleratesTruncatedTail: Bool,
+        body: (_ line: UnsafeRawBufferPointer, _ unterminated: Bool) throws -> Void
     ) throws {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
@@ -167,7 +175,10 @@ public enum JSONLReader {
             var input = ZSTD_inBuffer(src: nil, size: 0, pos: 0)
             guard try decodeStep(&input) > 0 else { break }
         }
-        guard lastResult == 0 else { throw CorruptCompressedFile() }   // 文件在压缩途中被读到：这次不算
+        guard lastResult == 0 else {                                    // 文件在压缩途中被读到：这次不算
+            if toleratesTruncatedTail { return }                       // 逐帧追加的文件：完整的行已经交出去了
+            throw CorruptCompressedFile()
+        }
         try emit(pending[...], unterminated: true)                     // 尾行无换行
     }
 

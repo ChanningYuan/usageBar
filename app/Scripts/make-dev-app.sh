@@ -3,7 +3,9 @@
 # 「只认 .app 的功能」——登录项 SMAppService、系统通知、Dock/LaunchServices 行为等。
 # 这类功能 debug 裸可执行文件测不出（v0.3.28 开机自启踩过：公证烧完才第一次真实验证）。
 #
-# ⚠️ 只许本机验收用：ad-hoc 临时签名、未公证，严禁分发、严禁当 dist 产物上传。
+# ⚠️ 默认 ad-hoc 临时签名，只许本机验收。要拿到自己的另一台电脑上验收：
+#    --sign "Developer ID Application: …" --source-home "~" --allow-network --version 0.3.51-test1
+#    （仍未公证，对方首次打开要到系统设置点「仍要打开」）。任何情况都严禁当 dist 产物上传、严禁对外发布。
 # ⚠️ 独立 bundle id；测试根目录必须由 --test-root 嵌入或启动时给 USAGEBAR_TEST_ROOT。
 #    所有用量/偏好隔离，默认不联网或注册登录项；不改 launchctl 等全局启动环境。
 set -euo pipefail
@@ -15,6 +17,9 @@ BUNDLE_ID=com.yuanchenyu.usageBar.testing
 APP_NAME="usageBar Test"
 TEST_ROOT=""
 SOURCE_HOME=""
+ALLOW_NETWORK=0
+SIGN_ID="-"
+VERSION=""
 while (($#)); do
     case "$1" in
         --configuration) CONFIGURATION="${2:?Missing configuration}"; shift 2 ;;
@@ -22,6 +27,9 @@ while (($#)); do
         --name) APP_NAME="${2:?Missing app name}"; shift 2 ;;
         --test-root) TEST_ROOT="${2:?Missing test root}"; shift 2 ;;
         --source-home) SOURCE_HOME="${2:?Missing source home}"; shift 2 ;;
+        --sign) SIGN_ID="${2:?Missing signing identity}"; shift 2 ;;
+        --version) VERSION="${2:?Missing version}"; shift 2 ;;
+        --allow-network) ALLOW_NETWORK=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -33,7 +41,7 @@ if [[ -n "$TEST_ROOT" ]]; then
     case "$TEST_ROOT" in "$HOME/Library/Application Support/usageBar"*) echo "Test data must not use the production data directory" >&2; exit 2 ;; esac
 fi
 if [[ -n "$SOURCE_HOME" ]]; then
-    [[ -n "$TEST_ROOT" && "$SOURCE_HOME" == /* ]] || { echo "--source-home requires --test-root and an absolute path" >&2; exit 2; }
+    [[ -n "$TEST_ROOT" && ( "$SOURCE_HOME" == /* || "$SOURCE_HOME" == "~" ) ]] || { echo "--source-home requires --test-root and an absolute path (or a literal ~ for the running user)" >&2; exit 2; }
 fi
 
 swift build -c "$CONFIGURATION"
@@ -54,6 +62,12 @@ fi
 if [[ -n "$SOURCE_HOME" ]]; then
     /usr/bin/plutil -insert UsageBarSourceHome -string "$SOURCE_HOME" "$APP/Contents/Info.plist"
 fi
+if [[ -n "$VERSION" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
+fi
+if ((ALLOW_NETWORK)); then
+    /usr/libexec/PlistBuddy -c "Add :UsageBarAllowNetwork bool true" "$APP/Contents/Info.plist"
+fi
 /usr/libexec/PlistBuddy -c "Set :SUEnableAutomaticChecks false" "$APP/Contents/Info.plist"
 # 和正式包使用同一资源位置；应用的 BundleIconLoader 从 Contents/Resources 查找。
 # 缺资源必须中止，不再用空图标和缺价目伪装成可验收包。
@@ -69,19 +83,21 @@ mkdir -p "$APP/Contents/Frameworks"
 ditto "$SPARKLE_SOURCE" "$APP/Contents/Frameworks/Sparkle.framework"
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/usageBar"
 
+CS=(codesign --force -s "$SIGN_ID")
+[[ "$SIGN_ID" == "-" ]] || CS+=(--options runtime --timestamp)
 # ad-hoc 签名（SMAppService 等系统接口要求 app 有有效签名，临时签名即可）
 SPK="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
 for NESTED in "$SPK/XPCServices/Downloader.xpc" "$SPK/XPCServices/Installer.xpc" \
               "$SPK/Updater.app" "$SPK/Autoupdate"; do
-    codesign --force -s - "$NESTED"
+    "${CS[@]}" "$NESTED"
 done
-codesign --force -s - "$APP/Contents/Frameworks/Sparkle.framework"
+"${CS[@]}" "$APP/Contents/Frameworks/Sparkle.framework"
 for RESOURCE_BUNDLE in "$APP/Contents/Resources/"*.bundle; do
     [[ -d "$RESOURCE_BUNDLE" ]] || continue
-    codesign --force -s - "$RESOURCE_BUNDLE"
+    "${CS[@]}" "$RESOURCE_BUNDLE"
 done
-codesign --force -s - "$APP/Contents/MacOS/usageBar"
-codesign --force -s - "$APP"
+"${CS[@]}" "$APP/Contents/MacOS/usageBar"
+"${CS[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 
 echo "✓ dev-app 壳已组装: $APP"
@@ -90,4 +106,4 @@ if [[ -n "$TEST_ROOT" ]]; then
 else
     echo "  USAGEBAR_TEST_ROOT=/absolute/test/workspace \"$APP/Contents/MacOS/usageBar\""
 fi
-echo "  来源只读，结果写独立测试目录；默认不联网、不自动注册登录项。"
+echo "  来源只读，结果写独立测试目录；默认不联网、不自动注册登录项（--allow-network 时会联网查价目和额度）。"

@@ -14,12 +14,21 @@ public struct StatRecord: Codable, Sendable, Equatable {
     public let token: Int
     /// token 里「缓存命中读取」的分量（双色进度条浅色段 + 悬浮气泡用）；无缓存 provider 为 0
     public let cachedToken: Int
+    /// token 里「输出」的分量（来自明细账本）；没有明细的老历史按 0 算
+    public let outputToken: Int
 
-    public init(provider: String, time: String, token: Int, cachedToken: Int = 0) {
+    /// 缓存命中率 = 缓存读 / 全部输入，与详情页 `TokenBreakdown.hitRate` 同一口径
+    public var hitRate: Double {
+        let input = token - outputToken
+        return input > 0 ? min(1, Double(cachedToken) / Double(input)) : 0
+    }
+
+    public init(provider: String, time: String, token: Int, cachedToken: Int = 0, outputToken: Int = 0) {
         self.provider = provider
         self.time = time
         self.token = token
         self.cachedToken = cachedToken
+        self.outputToken = outputToken
     }
 }
 

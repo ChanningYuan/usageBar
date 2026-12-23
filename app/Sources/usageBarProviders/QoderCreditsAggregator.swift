@@ -109,10 +109,11 @@ public enum QoderCreditsAggregator {
                 return $0.modelId < $1.modelId
             }
         }
+        let shortIDs = SessionShortID.make(all: sessions.keys)
         let sessionRecords = sessions.map { id, row in
             SessionDetailRecord(sessionId: id,
                                 title: id == "usagebar:unresolved-credits" ? "归属待确认的请求" : titles[id] ?? "(无标题会话)",
-                                subtitle: id == "usagebar:unresolved-credits" ? "请核对原始记录" : String(id.prefix(8)),
+                                subtitle: id == "usagebar:unresolved-credits" ? "请核对原始记录" : shortIDs[id] ?? id,
                                 lastActivity: row.activity, tokens: row.tokens, cost: row.credits.value,
                                 credits: row.credits, models: modelRecords(sessionModels[id] ?? [:]))
         }.sorted {

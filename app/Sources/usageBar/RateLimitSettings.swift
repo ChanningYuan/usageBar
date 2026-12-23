@@ -15,7 +15,7 @@ final class RateLimitSettings: ObservableObject {
     static let shared = RateLimitSettings()
 
     /// 逻辑开关 id（≠ provider 实例 id：qoder 覆盖 CLI / IDE）
-    static let logicalIds = ["codex", "claude-code", "qoder", "qwen-work", "doubao-work", "workbuddy"]
+    static let logicalIds = ["codex", "claude-code", "qoder", "qwen-work", "doubao-work", "workbuddy", "antigravity"]
     /// 有历史、但从没保存过选择的升级用户：保留原默认（Cursor 已于 v0.3.49 下架）。
     /// Claude / Qoder / 千问办公 / 豆包工作涉及钥匙串授权，默认关，让用户主动开 + 走引导。
     /// ⚠️ 豆包工作的额度**和积分**都靠这一个开关（没有本地日志可读）：关着时主列表那一行没有数，只挂「去开启」。

@@ -17,6 +17,10 @@ public enum ProviderPresence {
         case "codex": paths = [".codex/sessions", ".codex/archived_sessions"]; apps = ["Codex.app", "ChatGPT.app"]
         case "workbuddy": paths = [".workbuddy/projects"]; apps = ["WorkBuddy.app"]
         case "opencode": paths = [".local/share/opencode"]; apps = ["OpenCode.app"]
+        case "dsh": paths = [".dsh/sessions"]; apps = []
+        case "antigravity":
+            paths = AntigravityConversation.roots.map { $0 + "/conversations" }
+            apps = ["Antigravity.app"]
         default: return false
         }
         let fm = FileManager.default

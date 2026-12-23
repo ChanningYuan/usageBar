@@ -182,7 +182,7 @@ public actor WorkBuddyDetailScanner {
                 ?? m?.cwd.map { ($0 as NSString).lastPathComponent }
                 ?? "(无标题会话)"
             return SessionDetailRecord(
-                sessionId: sid, title: title, subtitle: String(sid.prefix(8)),
+                sessionId: sid, title: title, subtitle: SessionShortID.make(sid),
                 lastActivity: v.last, tokens: v.tb, cost: v.credit)
         }.sorted { $0.tokens.total > $1.tokens.total }
 

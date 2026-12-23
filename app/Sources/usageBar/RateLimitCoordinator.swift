@@ -122,6 +122,7 @@ enum RateLimitCoordinator {
         case "qwen-work":   snap = await readQwenWork(now: now, force: force, revision: revision)
         case "doubao-work": snap = await readDoubaoWork(now: now, force: force, revision: revision)
         case "workbuddy":   snap = await WorkBuddyRateLimitReader().read(now: now)
+        case "antigravity": snap = await AntigravityRateLimitReader().read(now: now)
         default:            snap = nil
         }
         guard canCommitAccountRead(logicalId, revision: revision) else { return }

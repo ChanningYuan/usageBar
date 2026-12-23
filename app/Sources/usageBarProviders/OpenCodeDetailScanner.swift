@@ -81,7 +81,7 @@ public actor OpenCodeDetailScanner {
             return SessionDetailRecord(
                 sessionId: sid,
                 title: title.isEmpty ? String(sid.prefix(12)) : title,
-                subtitle: String(sid.prefix(8)),
+                subtitle: SessionShortID.make(sid),
                 lastActivity: val.lastActivity,
                 tokens: val.tokens,
                 cost: val.cost

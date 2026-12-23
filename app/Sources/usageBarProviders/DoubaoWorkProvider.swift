@@ -109,7 +109,7 @@ public struct DoubaoWorkProvider: UsageProvider {
 /// 豆包工作详情页的收尾加工（v0.3.45）。聚合本身走通用的 `LedgerDetailAggregator`，这里只补两件它不知道的事。
 public enum DoubaoWorkDetail {
     /// - 会话行副标题：「09-13 · Auto」——最后一次消耗的日期 + 这个会话用过的模型（积分多的在前）。
-    ///   通用聚合器拿会话 id 前 8 位当副标题；豆包的会话 id 是标题哈希，给人看没意义。
+    ///   通用聚合器拿会话短 ID 当副标题；豆包的会话 id 是标题哈希，给人看没意义。
     /// - 积分同步状态：`costAvailable` / `costSyncedAt`，Hero 据此写「截至 HH:mm」或「积分未开启」。
     public static func decorated(
         _ detail: ProviderDetail, details: [FileDetailRecord],

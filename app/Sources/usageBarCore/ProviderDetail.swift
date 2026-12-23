@@ -46,9 +46,13 @@ public struct TokenBreakdown: Sendable, Equatable, Codable {
     /// 缓存命中读取分量（= cacheRead，进度条浅色段口径）。
     public var cached: Int { cacheRead }
 
-    /// 缓存命中率（与主行「% 缓存命中」口径一致：cached / total）。
+    /// 全部输入：没走缓存的 + 缓存写 + 缓存读。
+    public var totalInput: Int { input + cacheCreate + cacheRead }
+
+    /// 缓存命中率 = 缓存读 / 全部输入（v0.3.51 起全 app 只有这一个口径，主列表见 `StatRecord.hitRate`）。
+    /// 输出不可能命中缓存，不进分母；此前除以总量，回答越长命中率越低，和 dsh 等工具自己的数对不上。
     public var hitRate: Double {
-        total > 0 ? Double(cached) / Double(total) : 0
+        totalInput > 0 ? Double(cacheRead) / Double(totalInput) : 0
     }
 
     public mutating func add(_ o: TokenBreakdown) {
@@ -70,7 +74,7 @@ public struct SessionDetailRecord: Sendable, Equatable, Identifiable {
     public let sessionId: String
     /// 可读标题：ai-title → 首条用户输入 → cwd 目录名 兜底
     public let title: String
-    /// 副标题 = sessionId 前 8 位
+    /// 副标题 = 会话短 ID（见 `SessionShortID`）；个别来源换成自己的说明文字
     public let subtitle: String
     /// 最后活动时间（按时间排序用）
     public let lastActivity: Date
@@ -79,12 +83,14 @@ public struct SessionDetailRecord: Sendable, Equatable, Identifiable {
     public let cost: Double
     public let credits: CreditUsage?
     public let models: [ModelDetailRecord]
+    /// 其中查不到价目、没算进 `cost` 的 token（只对按价目表算钱的来源有意义）
+    public let unpricedTokens: Int
 
     public var id: String { sessionId }
 
     public init(sessionId: String, title: String, subtitle: String,
                 lastActivity: Date, tokens: TokenBreakdown, cost: Double,
-                credits: CreditUsage? = nil, models: [ModelDetailRecord] = []) {
+                credits: CreditUsage? = nil, models: [ModelDetailRecord] = [], unpricedTokens: Int = 0) {
         self.sessionId = sessionId
         self.title = title
         self.subtitle = subtitle
@@ -93,6 +99,32 @@ public struct SessionDetailRecord: Sendable, Equatable, Identifiable {
         self.cost = cost
         self.credits = credits
         self.models = models
+        self.unpricedTokens = unpricedTokens
+    }
+}
+
+/// 会话短 ID：取**后** 8 位。各家 ID 的开头常是固定前缀或时间（dsh 的 `session-…`、Codex 的时间戳），
+/// 取前 8 位会撞在一起（本机 185 个 Codex 会话撞了 13 个，取后 8 位为 0）。
+public enum SessionShortID {
+    public static func make(_ id: String) -> String { String(id.suffix(8)) }
+
+    /// 一批会话一起取：仍有重复的那几个每次多取 4 位，直到分得开
+    public static func make(all ids: some Sequence<String>) -> [String: String] {
+        var result: [String: String] = [:]
+        var pending = Set(ids)
+        var length = 8
+        while !pending.isEmpty {
+            let groups = Dictionary(grouping: pending) { String($0.suffix(length)) }
+            pending = []
+            for (short, members) in groups {
+                // 整个 ID 都用上了就到头（一个恰好是另一个的结尾）
+                for id in members {
+                    if members.count == 1 || id.count <= length { result[id] = short } else { pending.insert(id) }
+                }
+            }
+            length += 4
+        }
+        return result
     }
 }
 
@@ -130,11 +162,14 @@ public struct SourceDetailRecord: Sendable, Equatable, Identifiable {
     public let source: ClaudeSource
     public let tokens: TokenBreakdown
     public let cost: Double
+    /// 其中查不到价目、没算进 `cost` 的 token
+    public let unpricedTokens: Int
 
     public var id: String { source.rawValue }
     public var hitRate: Double { tokens.hitRate }
 
-    public init(source: ClaudeSource, tokens: TokenBreakdown, cost: Double) {
+    public init(source: ClaudeSource, tokens: TokenBreakdown, cost: Double, unpricedTokens: Int = 0) {
+        self.unpricedTokens = unpricedTokens
         self.source = source
         self.tokens = tokens
         self.cost = cost
@@ -168,11 +203,15 @@ public struct ProviderDetail: Sendable, Equatable {
     public var modelCount: Int { models.count }
     public var sessionCount: Int { sessions.count }
 
+    /// 其中查不到价目、没算进 `cost` 的 token（只对按价目表算钱的来源有意义）
+    public let unpricedTokens: Int
+
     public init(providerId: String, windowId: String, tokens: TokenBreakdown,
                 cost: Double, costAvailable: Bool = true, costSyncedAt: Date? = nil,
                 sources: [SourceDetailRecord] = [],
                 models: [ModelDetailRecord], sessions: [SessionDetailRecord],
-                credits: CreditUsage? = nil) {
+                credits: CreditUsage? = nil, unpricedTokens: Int = 0) {
+        self.unpricedTokens = unpricedTokens
         self.providerId = providerId
         self.windowId = windowId
         self.tokens = tokens

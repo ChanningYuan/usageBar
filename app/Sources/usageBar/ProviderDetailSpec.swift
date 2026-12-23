@@ -127,25 +127,6 @@ enum MetricBlock {
     case parent(MetricKind, child: MetricKind)
 }
 
-// MARK: - 缓存命中环口径
-
-enum RingMode {
-    /// 缓存命中 / 总量（与主行一致）—— Claude 系
-    case ofTotal
-    /// 缓存命中 / 输入（= cached / (净输入 + cached)，prompt cache 命中率，语义更贴切）—— Codex 系
-    case ofInput
-
-    func rate(_ t: TokenBreakdown) -> Double {
-        switch self {
-        case .ofTotal:
-            return t.hitRate
-        case .ofInput:
-            let fullInput = t.input + t.cacheRead
-            return fullInput > 0 ? Double(t.cacheRead) / Double(fullInput) : 0
-        }
-    }
-}
-
 // MARK: - 扫描器
 
 /// Claude 同构 transcript 的「源」：根目录 + 文件过滤。
@@ -179,6 +160,8 @@ enum DetailScannerKind {
     /// Codex 用。
     case codexRollout(root: URL, requirePath: String?)
     case openCode
+    case dsh
+    case antigravity
     case workBuddy
     case qoderIde
     case qwenWork
@@ -214,7 +197,6 @@ struct ProviderDetailSpec {
     /// 这两家**整列不出现**，不放一列「—」（2026-10-13 用户拍板）。其余来源某个模型拿不到耗时时
     /// 那一格留空。⚠️ 新接来源：解析时没往明细里写 `timing` 就设 false，否则会是一整列空白。
     let hasSpeed: Bool
-    let ring: RingMode
     let costUnit: CostUnit
     let accentDark: String
     let accentLight: String
@@ -222,7 +204,7 @@ struct ProviderDetailSpec {
 
     init(metricRows: [[MetricBlock]], hasSources: Bool, hasSessions: Bool,
          hasQuotaModule: Bool = true, hasTokens: Bool = true, hasSpeed: Bool = true,
-         ring: RingMode, costUnit: CostUnit,
+         costUnit: CostUnit,
          accentDark: String, accentLight: String, scanner: DetailScannerKind) {
         self.metricRows = metricRows
         self.hasSources = hasSources
@@ -230,7 +212,6 @@ struct ProviderDetailSpec {
         self.hasQuotaModule = hasQuotaModule
         self.hasTokens = hasTokens
         self.hasSpeed = hasSpeed
-        self.ring = ring
         self.costUnit = costUnit
         self.accentDark = accentDark
         self.accentLight = accentLight
@@ -298,7 +279,7 @@ enum ProviderDetailRegistry {
         "claude-code": ProviderDetailSpec(
             metricRows: [[.tile(.input), .tile(.output)],
                          [.tile(.cacheRead), .tile(.cacheCreate)]],
-            hasSources: true, hasSessions: true, ring: .ofTotal, costUnit: .equivalentUSD,
+            hasSources: true, hasSessions: true, costUnit: .equivalentUSD,
             accentDark: "#E8794F", accentLight: "#C85A2B",
             scanner: .claudeTranscript(claudeSource)),
 
@@ -308,7 +289,7 @@ enum ProviderDetailRegistry {
         "cowork": ProviderDetailSpec(
             metricRows: [[.tile(.input), .tile(.output)],
                          [.tile(.cacheRead), .tile(.cacheCreate)]],
-            hasSources: false, hasSessions: true, ring: .ofTotal, costUnit: .equivalentUSD,
+            hasSources: false, hasSessions: true, costUnit: .equivalentUSD,
             accentDark: "#D98A63", accentLight: "#A04A22",
             scanner: .claudeTranscript(coworkSource)),
 
@@ -316,7 +297,7 @@ enum ProviderDetailRegistry {
         "codex": ProviderDetailSpec(
             metricRows: [[.parent(.inputWithCache, child: .cacheRead),
                           .parent(.output, child: .reasoning)]],
-            hasSources: false, hasSessions: true, ring: .ofInput, costUnit: .equivalentUSD,
+            hasSources: false, hasSessions: true, costUnit: .equivalentUSD,
             accentDark: "#34BE95", accentLight: "#0C8163",
             scanner: .codexRollout(root: codexRoot, requirePath: nil)),
 
@@ -324,9 +305,27 @@ enum ProviderDetailRegistry {
         "opencode": ProviderDetailSpec(
             metricRows: [[.tile(.input), .parent(.output, child: .reasoning)],
                          [.tile(.cacheRead), .tile(.cacheCreate)]],
-            hasSources: false, hasSessions: true, ring: .ofTotal, costUnit: .equivalentUSD,
+            hasSources: false, hasSessions: true, costUnit: .equivalentUSD,
             accentDark: "#F59E0B", accentLight: "#B45309",
             scanner: .openCode),
+
+        // 指标布局同 OpenCode；没有额度可查（API 按量付费）
+        "dsh": ProviderDetailSpec(
+            metricRows: [[.tile(.input), .parent(.output, child: .reasoning)],
+                         [.tile(.cacheRead), .tile(.cacheCreate)]],
+            hasSources: false, hasSessions: true, hasQuotaModule: false,
+            costUnit: .equivalentUSD,
+            accentDark: "#7B93FF", accentLight: "#3D55D9",
+            scanner: .dsh),
+
+        // 对话库只记每次调用的时间点、不记耗时 → 没有速度列
+        "antigravity": ProviderDetailSpec(
+            metricRows: [[.tile(.input), .parent(.output, child: .reasoning)],
+                         [.tile(.cacheRead), .tile(.cacheCreate)]],
+            hasSources: false, hasSessions: true, hasSpeed: false,
+            costUnit: .equivalentUSD,
+            accentDark: "#5CA2FF", accentLight: "#1F6FE0",
+            scanner: .antigravity),
 
 
         // ── Qoder：不按打码模型名估价；CLI 读本地逐请求积分，IDE 暂无积分数据。
@@ -342,7 +341,7 @@ enum ProviderDetailRegistry {
         "qoder-cli": ProviderDetailSpec(
             metricRows: [[.tile(.input), .tile(.output)],
                          [.tile(.cacheRead)]],
-            hasSources: false, hasSessions: true, ring: .ofTotal, costUnit: .recordedCredits,
+            hasSources: false, hasSessions: true, costUnit: .recordedCredits,
             accentDark: "#35C2B1", accentLight: "#0C7A6E",
             scanner: .claudeTranscript(qoderCliSource)),
 
@@ -350,7 +349,7 @@ enum ProviderDetailRegistry {
         "qoder-ide": ProviderDetailSpec(
             metricRows: [[.tile(.input), .tile(.output)],
                          [.tile(.cacheRead)]],
-            hasSources: false, hasSessions: true, ring: .ofTotal, costUnit: .unavailable,
+            hasSources: false, hasSessions: true, costUnit: .unavailable,
             accentDark: "#35A8CE", accentLight: "#0B5266",
             scanner: .qoderIde),
 
@@ -368,7 +367,7 @@ enum ProviderDetailRegistry {
             // v0.3.38：额度模块要画（每日 / 周期 / 长期三行 + 各包小字，照 Codex 的样式）。
             // 之前 false 是因为「只有一个剩余可用、主列表已经显示过」，现在三类各有已用/额度/到期。
             hasSources: false, hasSessions: true, hasQuotaModule: true,
-            ring: .ofTotal, costUnit: .creditsTotalOnly,
+            costUnit: .creditsTotalOnly,
             accentDark: "#45E59A", accentLight: "#147A52",
             scanner: .qwenWork),
 
@@ -378,7 +377,7 @@ enum ProviderDetailRegistry {
         "workbuddy": ProviderDetailSpec(
             metricRows: [[.tile(.input), .parent(.output, child: .reasoning)],
                          [.tile(.cacheRead)]],
-            hasSources: false, hasSessions: true, ring: .ofTotal, costUnit: .credits,
+            hasSources: false, hasSessions: true, costUnit: .credits,
             accentDark: "#8A8AE8", accentLight: "#4A4AC0",
             scanner: .workBuddy),
         // 豆包工作（v0.3.45）：只有积分，没有 token。无指标区；按模型 / 按会话都有真实积分（服务端逐笔带模型与会话）。
@@ -388,7 +387,7 @@ enum ProviderDetailRegistry {
             metricRows: [],
             hasSources: false, hasSessions: true, hasQuotaModule: true, hasTokens: false,
             hasSpeed: false,   // 没有 token 数，就没有每秒 token 数
-            ring: .ofTotal, costUnit: .itemizedCredits,
+            costUnit: .itemizedCredits,
             accentDark: "#3C7BFF", accentLight: "#1F5FD6",
             scanner: .doubaoWork),
     ]

@@ -40,6 +40,8 @@ enum ProviderMetaLookup {
         "codex": .init(id: "codex", displayName: "Codex", brandColor: "#10A37F"),
         "workbuddy": .init(id: "workbuddy", displayName: "WorkBuddy", brandColor: "#5B5BD6"),
         "opencode": .init(id: "opencode", displayName: "OpenCode", brandColor: "#F59E0B"),
+        "dsh": .init(id: "dsh", displayName: "DeepSeek Harness", brandColor: "#4D6BFE"),
+        "antigravity": .init(id: "antigravity", displayName: "Antigravity", brandColor: "#3186FF"),
     ]
 
     static func meta(for id: String) -> ProviderMeta {
@@ -206,6 +208,21 @@ struct ProviderIcon: View {
                 } else {
                     roundedBox(bg: "#F59E0B") {
                         Text("OC").font(.system(size: 8, weight: .semibold)).foregroundStyle(.white)
+                    }
+                }
+            case "dsh":
+                roundedBoxWithBundleImage(bg: "#4D6BFE", name: "dsh", ext: "svg")
+            case "antigravity":
+                // 反重力:官方图标(方形深色底,自己裁圆角)
+                if let img = BundleIconLoader.load(name: "antigravity", ext: "png") {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: size, height: size)
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                } else {
+                    roundedBox(bg: "#3186FF") {
+                        Text("AG").font(.system(size: 8, weight: .semibold)).foregroundStyle(.white)
                     }
                 }
             default:
@@ -812,7 +829,8 @@ struct ProviderRowView: View {
 
     private var meta: ProviderMeta { ProviderMetaLookup.meta(for: stat.provider) }
     private var cached: Int { max(0, min(stat.cachedToken, stat.token)) }
-    private var nonCached: Int { max(0, stat.token - cached) }
+    private var output: Int { max(0, min(stat.outputToken, stat.token - cached)) }
+    private var nonCached: Int { max(0, stat.token - cached - output) }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -834,12 +852,12 @@ struct ProviderRowView: View {
                             .foregroundStyle(.tertiary)
                     } else if cached > 0 {
                         // 缓存命中率（次要）；hover 它 → 弹绝对值拆分气泡（缓存信息聚在一处）
-                        Text(String(format: "%.1f%% 缓存命中", Double(cached) / Double(stat.token) * 100))
+                        Text(String(format: "%.1f%% 缓存命中", stat.hitRate * 100))
                             .font(.system(size: 9))
                             .foregroundStyle(.tertiary)
                             .contentShape(Rectangle())
                             .onHover { hoveringCache = $0 }
-                            .overlay(alignment: .top) {
+                            .overlay(alignment: .topTrailing) {
                                 if hoveringCache { cacheBubble.offset(y: -28).allowsHitTesting(false) }
                             }
                     }
@@ -862,12 +880,16 @@ struct ProviderRowView: View {
         .frame(height: 32)
     }
 
-    // 悬浮气泡：缓存/非缓存绝对值（白卡片样式，与数字/合计的复制浮层一致）
+    // 悬浮气泡：缓存 / 其他输入 / 输出的绝对值，前两项之比就是命中率；老历史没有明细时退回两段（白卡片样式，与数字/合计的复制浮层一致）
     private var cacheBubble: some View {
         HStack(spacing: 10) {
             bubbleSeg(label: "缓存", value: cached)
             Divider().frame(height: 12)
-            bubbleSeg(label: "非缓存", value: nonCached)
+            bubbleSeg(label: output > 0 ? "其他输入" : "非缓存", value: nonCached)
+            if output > 0 {
+                Divider().frame(height: 12)
+                bubbleSeg(label: "输出", value: output)
+            }
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
         .background(
