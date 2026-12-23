@@ -13,12 +13,12 @@
 <table>
 <tr>
 <td width="50%" valign="top">
-<img src="assets/screenshot.png" alt="usageBar 菜单栏 popover：各 AI 编程工具的今日 token 用量条形图，含缓存命中率（旧版截图，部分工具已不再支持）" width="100%">
-<sub><b>菜单栏一览</b> — 各工具的用量条形图 + 缓存命中率，合计直接显示在菜单栏上（旧版截图，支持的工具以下表为准）</sub>
+<img src="assets/screenshot.png" alt="usageBar 今日面板，展示 11 个工具的用量与账号额度（演示数据）" width="100%">
+<sub><b>菜单栏一览</b> — 查看今日合计、各工具用量及账号额度（演示数据）</sub>
 </td>
 <td width="50%" valign="top">
-<img src="assets/detail.png" alt="usageBar 详情页：账号额度、Token 构成、按来源/按模型/按会话拆分" width="100%">
-<sub><b>点进去看细节</b> — 账号额度与重置时间、Token 四维构成、按来源 / 按模型 / 按会话拆分与等效花费</sub>
+<img src="assets/detail.png" alt="Claude Code 今日详情，展示账号额度、用量构成和等效花费（演示数据）" width="100%">
+<sub><b>点进去看细节</b> — 按来源、模型或会话查看用量和等效花费（演示数据）</sub>
 </td>
 </tr>
 </table>
