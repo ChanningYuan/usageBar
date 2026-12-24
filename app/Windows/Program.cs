@@ -63,7 +63,7 @@ internal sealed class TrayWindow : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开 usageBar", null, (_,_) => Reveal());
         menu.Items.Add("刷新用量和额度", null, (_,_) => RefreshBook(true));
-        menu.Items.Add("偏好设置", null, (_,_) => PreferencesDialog());
+        menu.Items.Add("偏好设置与账号额度", null, (_,_) => { Reveal(); PreferencesDialog(); });
         menu.Items.Add("退出", null, (_,_) => { quit = true; Close(); });
         tray = new NotifyIcon { Text = Text, Visible = true, Icon = Icon, ContextMenuStrip = menu };
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) { if (Visible) Hide(); else Reveal(); } };

@@ -15,7 +15,7 @@ internal record Source(string Provider, string Kind, string Path, string Session
             var f = new FileInfo(path);
             return f.Exists ? $"{f.LastWriteTimeUtc.Ticks}/{f.Length}" : "-";
         }
-        return Hash("v2|" + Path + "|" + Stat(Path) + (Kind is "agy-db" or "opencode" ? Stat(Path + "-wal") : ""));
+        return Hash("v3|" + Path + "|" + Stat(Path) + (Kind is "agy-db" or "opencode" ? Stat(Path + "-wal") : ""));
     }
 }
 

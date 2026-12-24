@@ -30,7 +30,7 @@ internal static class Display
         using var data = JsonDocument.Parse(stream);
         return data.RootElement.Get("providers").Clone();
     });
-    public static double? Estimate(IEnumerable<Item> items)
+    public static double? Estimate(IEnumerable<Item> items, int part=0)
     {
         double total = 0;
         foreach (var group in items.GroupBy(x=>x.Model))
@@ -48,7 +48,9 @@ internal static class Display
             var read = price.Number("cache_read");
             var write = price.Number("cache_write");
             if ((read==null && a.Cached>0) || (write==null && a.Written>0)) return null;
-            total += ((a.Input-a.Cached-a.Written)*input + a.Output*output + a.Cached*(read??0) + a.Written*(write??0))/1e6;
+            double net=(a.Input-a.Cached-a.Written)*input, generated=a.Output*output;
+            double hit=a.Cached*(read??0), created=a.Written*(write??0);
+            total += (part switch { 1=>net,2=>generated,3=>hit,4=>created,_=>net+generated+hit+created })/1e6;
         }
         return total;
     }

@@ -38,7 +38,8 @@ internal sealed class Transcripts(Source file, string stamp)
                         var u = m.Get("usage");
                         if (u.ValueKind != JsonValueKind.Object || (m.Str("id") is string id && !seen.Add(id))) break;
                         var rid = file.Kind == "qoder" ? u.Str("request_id") : null;
-                        Add(r.Time(), m.Str("model"), Standard(u, false), rid == null ? null : Hash(rid));
+                        Add(r.Time(), m.Str("model"), Standard(u, false), rid == null ? null : Hash(rid),
+                            origin:file.Kind=="claude" ? ClaudeOrigin(m.Str("id")??"",m.Str("model")??"") : null);
                         break;
                     case "segments" when t == "model.response.completed" && r.Str("request_id") is string request:
                         var d = r.Get("data");
@@ -54,11 +55,16 @@ internal sealed class Transcripts(Source file, string stamp)
         return new(file.Provider, file.Kind, stamp, session, calls, parent, invalid);
     }
 
-    void Add(DateTimeOffset? time, string? name, Amount a, string? request = null, Amount? last = null)
+    // Same source classification as ClaudeSource.swift. Only store the category.
+    internal static string ClaudeOrigin(string id, string model) =>
+        model.StartsWith("claude-",StringComparison.OrdinalIgnoreCase) && id.StartsWith("msg_")
+        && !id.StartsWith("msg_vrtx_") && !id.StartsWith("msg_bdrk_") ? "官方直连 (Anthropic)" : "中转 / 代理";
+
+    void Add(DateTimeOffset? time, string? name, Amount a, string? request = null, Amount? last = null,string? origin=null)
     {
         if (a.Total <= 0) return;
         if (time == null) { invalid++; return; }
-        calls.Add(new(time.Value, Model(name), a, request, last));
+        calls.Add(new(time.Value, Model(name), a, request, last,Origin:origin));
     }
 
     static Amount Standard(JsonElement u, bool includesRead)

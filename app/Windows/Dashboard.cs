@@ -18,6 +18,7 @@ internal sealed class Dashboard : Control
     readonly List<(RectangleF Area,Action Click)> targets=[];
     readonly Dictionary<string,Quota> quotas=[];
     readonly ToolTip tip=new() { InitialDelay=400 };
+    readonly Dictionary<int,string> tips=[];
     Preferences prefs=new();
     Snapshot state=new([],[],[],0,0);
     string? selected;
@@ -31,7 +32,7 @@ internal sealed class Dashboard : Control
     public bool Chronological => chronological;
     bool On(string p)=>prefs.Enabled.Contains(p);
     int RowHeight(string p)=>On(p) ? 70 : 47;
-    public int LogicalHeight => selected==null ? 82 + Providers.Where(p=>!prefs.Hidden.Contains(p)).Sum(RowHeight) : 654;
+    public int LogicalHeight => selected==null ? 82 + Providers.Where(p=>!prefs.Hidden.Contains(p)).Sum(RowHeight) : 695;
     int Footer => LogicalHeight-36;
     Graphics g=null!;
     DateTimeOffset now;
@@ -92,6 +93,7 @@ internal sealed class Dashboard : Control
         int index=Hit(e.Location);
         if (index==hover) return;
         hover=index;
+        tip.SetToolTip(this,tips.GetValueOrDefault(index,""));
         Cursor=index<0 ? Cursors.Default : Cursors.Hand;
         Invalidate();
     }
@@ -150,7 +152,7 @@ internal sealed class Dashboard : Control
         for (int i=0;i<prefs.Periods.Length;i++)
         {
             int d=prefs.Periods[i], l=x+width*i/prefs.Periods.Length, r=x+width*(i+1)/prefs.Periods.Length;
-            if (Target(l,y,r-l,22,()=> {days=d; scroll=0;})) Box(Divider,l,y,r-l,22,5);
+            if ((selected==null || y>=39) && Target(l,y,r-l,22,()=> {days=d; scroll=0;})) Box(Divider,l,y,r-l,22,5);
             if (i>0 && d!=days && prefs.Periods[i-1]!=days) Box(Hex("#B5B5B8"),l,y+5,1,12);
             if (d==days) Box(selected==null ? Hex("#CECED0"):Color.White,l+1,y+1,r-l-2,20,5);
             Label(Preferences.Choices.First(c=>c.Days==d).Label,l,y+11,r-l,11,Ink,d==days,Align.Center);
@@ -162,7 +164,7 @@ internal sealed class Dashboard : Control
         g.ScaleTransform(Width/(float)W,Height/(float)LogicalHeight);
         g.SmoothingMode=SmoothingMode.AntiAlias;
         g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-        targets.Clear();
+        targets.Clear(); tips.Clear();
         now=DateTimeOffset.Now;
         var rows=state.Rows.SelectPeriod(DateOnly.FromDateTime(now.LocalDateTime),days,prefs.Sunday)
             .Where(r=>!prefs.Hidden.Contains(r.Provider) && (selected==null || r.Provider==selected)).ToList();
@@ -188,6 +190,7 @@ internal sealed class Dashboard : Control
             int i=Array.IndexOf(Providers,p);
             if (Target(6,y,428,RowHeight(p),()=>{selected=p;chronological=false;Change();}))
                 Box(Hex("#F2F3F5"),6,y,428,RowHeight(p),7);
+            tips[targets.Count-1]=$"{p}   {a.Total:N0} token\n输入 {a.Input:N0}    输出 {a.Output:N0}    缓存命中 {a.Cached:N0}";
             IconAt(i,18,y+10);
             Label(p,48,y+17,179,13,Ink,true);
             string hint=state.Errors.Contains(p) ? "读取异常" : a.Total==0 ?
@@ -255,7 +258,8 @@ internal sealed class Dashboard : Control
             int ly=y+38;
             if (q==null || q.Limits.Count==0)
             {
-                Label(!On(p)?"在右下角设置中开启账号额度":q?.Note??"正在读取额度…",20,ly,393,11,Muted);
+                if (ly>51 && ly<Footer-12) Target(15,ly-11,401,22,()=>RequestSettings?.Invoke());
+                Label(!On(p)?"点击开启账号额度":q?.Note??"正在读取额度…",20,ly,393,11,On(p)?Muted:brand);
             }
             else foreach (var v in q.Limits)
             {
@@ -285,27 +289,30 @@ internal sealed class Dashboard : Control
         Label(Rate(a),364,y+37,63,11,Ink,true,Align.Center);
         Label("缓存命中",364,y+51,63,9,Muted,false,Align.Center);
         y+=86;
-        void Metric(int x,int pos,string symbol,string name,long count)
+        void Metric(int x,int pos,string symbol,string name,long count,int part)
         {
             Box(Color.White,x,pos,199,47,10);
             Box(Color.FromArgb(25,brand),x+9,pos+10,28,28,7);
             Label(symbol,x+9,pos+23,28,17,brand,true,Align.Center,"Segoe UI Symbol");
             Label(name,x+43,pos+13,145,10,Muted);
-            Label(count.ToString("N0"),x+43,pos+31,146,14,Ink,true,Align.Near,"Consolas");
+            Label(Short(count),x+43,pos+31,74,14,Ink,true,Align.Near,"Consolas");
+            Label(Price(Estimate(rows,part)),x+115,pos+31,76,11,Muted);
         }
-        Metric(14,y,"↓","净输入",Math.Max(0,a.Input-a.Cached-a.Written));
-        Metric(225,y,"↑","输出",a.Output);
-        Metric(14,y+56,"↯","缓存读",a.Cached);
-        Metric(225,y+56,"▤","缓存写",a.Written);
-        y+=116;
-        foreach (bool sessions in new[] {false,true})
+        Metric(14,y,"↓","净输入",Math.Max(0,a.Input-a.Cached-a.Written),1);
+        Metric(225,y,"↑","输出",a.Output,2);
+        Metric(14,y+56,"↯","缓存读",a.Cached,3);
+        Metric(225,y+56,"▤","缓存写",a.Written,4);
+        y+=111;
+        var sections=p=="Claude Code" ? new[]{"来源","模型","会话"} : new[]{"模型","会话"};
+        foreach (string section in sections)
         {
-            var groups=rows.GroupBy(r=>sessions ? r.Session : r.Model)
+            bool sessions=section=="会话";
+            var groups=rows.GroupBy(r=>sessions ? r.Session : section=="来源" ? r.Origin??"未知来源" : r.Model)
                 .Select(gr=>(gr.Key,sum:gr.SumUsage(),at:gr.Max(r=>r.Day),cost:Estimate(gr)));
             var ordered=sessions && chronological ? groups.OrderByDescending(r=>r.at) : groups.OrderByDescending(r=>r.sum.Total);
             Box(Divider,14,y,412,1);
-            Label(sessions?"按会话":"按模型",13,y+18,59,12,Muted,true);
-            Label($"{ordered.Count()} 个"+(sessions?"会话":"模型"),73,y+18,115,11,Muted);
+            Label("按"+section,13,y+18,59,12,Muted,true);
+            Label($"{ordered.Count()} 个"+section,73,y+18,115,11,Muted);
             if (sessions)
             {
                 for (int ix=0;ix<2;ix++)
@@ -316,10 +323,10 @@ internal sealed class Dashboard : Control
                     Label(byTime?"时间":"用量",sx,y+18,39,11,byTime==chronological?Color.White:Muted,true,Align.Center);
                 }
             }
-            y+=36;
+            y+=32;
             foreach (var item in ordered)
             {
-                int h=sessions?39:27;
+                int h=sessions?36:25;
                 if (y+h>=39 && y<Footer)
                 {
                     if (!sessions) Box(brand,17,y+10,7,7,3.5f);
@@ -332,7 +339,7 @@ internal sealed class Dashboard : Control
                 }
                 y+=h;
             }
-            y+=9;
+            y+=5;
         }
         if (rows.Count==0) Label("本期暂无用量记录",15,y+15,409,13,Muted,false,Align.Center);
         maxScroll=Math.Max(0,y+scroll-Footer);
@@ -340,8 +347,8 @@ internal sealed class Dashboard : Control
         if (scroll>maxScroll) { scroll=maxScroll; Invalidate(); }
         if (maxScroll>0)
         {
-            int h=Math.Max(24,560*560/(maxScroll+560));
-            Box(Hex("#B0B0B4"),435,44+(560-h)*scroll/(float)maxScroll,3,h,2);
+            int h=Math.Max(24,605*605/(maxScroll+605));
+            Box(Hex("#B0B0B4"),435,44+(605-h)*scroll/(float)maxScroll,3,h,2);
         }
     }
     void FooterBar(long total)
@@ -358,7 +365,9 @@ internal sealed class Dashboard : Control
             g.DrawImage(images[7],355,y-7,14,14);
         }
         Target(377,y-15,29,30,()=>RequestSettings?.Invoke());
+        tips[targets.Count-1]="偏好设置 · 账号额度";
         Target(406,y-15,32,30,()=>RequestRefresh?.Invoke());
+        tips[targets.Count-1]="刷新用量与额度 (Ctrl+R)";
         Label("⚙",377,y,29,17,Muted,false,Align.Center,"Segoe UI Symbol");
         Label("↻",406,y,32,19,Muted,false,Align.Center,"Segoe UI Symbol");
     }

@@ -16,10 +16,10 @@ internal readonly record struct Amount(long Input, long Output, long Cached = 0,
 }
 
 internal record Call(DateTimeOffset Time, string Model, Amount Usage,
-    string? Request = null, Amount? Last = null, string? Session = null);
+    string? Request = null, Amount? Last = null, string? Session = null, string? Origin = null);
 internal record Log(string Provider, string Kind, string Stamp, string Session, List<Call> Calls,
     string? Parent = null, int Invalid = 0);
-internal record Item(string Provider, string Session, DateOnly Day, string Model, Amount Usage);
+internal record Item(string Provider, string Session, DateOnly Day, string Model, Amount Usage, string? Origin = null);
 
 internal static class Fields
 {
@@ -67,7 +67,7 @@ internal static class Accounting
                 if (c.Request != null && !seen.Add(log.Provider + "|" + c.Request)) continue;
                 if (c.Usage.Total <= 0) continue;
                 rows.Add(new(log.Provider, c.Session ?? log.Session, DateOnly.FromDateTime(c.Time.LocalDateTime),
-                    c.Model, c.Usage with { Cached = Math.Min(c.Usage.Input, c.Usage.Cached) }));
+                    c.Model, c.Usage with { Cached = Math.Min(c.Usage.Input, c.Usage.Cached) },c.Origin));
             }
         }
         return rows;

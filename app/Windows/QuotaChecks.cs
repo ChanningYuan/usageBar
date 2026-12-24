@@ -22,6 +22,9 @@ internal static class QuotaChecks
         string file=Path.Combine(home,"pref.json");
         Preferences.Store(file,pref);
         check(Preferences.Load(file).Enabled.SetEquals(pref.Enabled),"quota preferences roundtrip");
+        check(Transcripts.ClaudeOrigin("msg_demo","claude-sonnet").StartsWith("官方") &&
+            Transcripts.ClaudeOrigin("msg_vrtx_test","claude-sonnet").StartsWith("中转") &&
+            Transcripts.ClaudeOrigin("msg_test","other").StartsWith("中转"),"Claude origin classification");
         var reset=now.AddHours(2.5).ToUnixTimeSeconds();
         var end=now.AddDays(3.5).ToUnixTimeSeconds();
         var input=new {rate_limits=new {
@@ -82,7 +85,7 @@ internal static class QuotaChecks
         var today=DateOnly.FromDateTime(now.LocalDateTime);
         var samples=new List<Item>();
         void Add(string provider,int index,string model,long net,long output,long cached,long written=0) =>
-            samples.Add(new(provider,Fields.Hash("mock"+provider+index),today,model,new Amount(net+cached+written,output,cached,written)));
+            samples.Add(new(provider,Fields.Hash("mock"+provider+index),today,model,new Amount(net+cached+written,output,cached,written),index==1 ? "官方直连 (Anthropic)" : "中转 / 代理"));
         Add("Claude Code",1,"claude-sonnet-4-6",710000,260000,5700000,690000);
         Add("Claude Code",2,"claude-opus-4-6",132000,68000,710000,130000);
         Add("Codex",3,"gpt-4.1",800000,220000,5180000);
@@ -92,6 +95,8 @@ internal static class QuotaChecks
         Add("Qoder CLI",7,"qoder",1960000,400000,740000);
         Add("OpenCode",8,"opencode",310000,92000,458000);
         check(Display.Estimate(samples.Where(r=>r.Provider=="Codex"))>0 && Display.Estimate(samples)==null,"only price known models");
+        var priced=samples.Where(r=>r.Provider=="Claude Code").ToList();
+        check(Math.Abs(Enumerable.Range(1,4).Sum(i=>Display.Estimate(priced,i)??0) - (Display.Estimate(priced)??-1))<.000001,"detail price components");
         using var board=new Dashboard();
         board.Configure(pref);
         board.Set(new Snapshot(samples,Accounting.Providers.ToHashSet(),[],0,0));
@@ -117,6 +122,8 @@ internal static class QuotaChecks
         board.ActivateAt(new(120,62));
         check(board.Selection=="Claude Code","tool selection");
         Draw("detail.png");
+        board.ActivateAt(new(405,560));
+        check(board.Chronological,"sort sessions by time");
         board.ActivateAt(new(193,149));
         check(board.Days==-7,"detail week tab");
         check(board.Back() && board.Selection==null && board.Days==-7,"back retains calendar period");
