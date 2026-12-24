@@ -5,34 +5,23 @@
         <item>
             <description><![CDATA[
 <style>a{color:#8a8a8e;text-decoration:none}a:hover{text-decoration:underline}hr{border:none;border-top:1px solid rgba(128,128,128,.28);margin:16px 0 12px}.full-log{font-size:.92em}</style>
-<h3>usageBar 0.3.51</h3>
+<h3>usageBar 0.3.52</h3>
 <p><b>新增</b></p>
 <ul>
-<li><b>支持 DeepSeek Harness（dsh）</b>：读本机会话日志，按模型、按会话看用量、缓存命中、等效花费和输出速度。子任务的用量算在发起它的会话里。</li>
-<li><b>支持 Antigravity（反重力）</b>：桌面版和 `agy` 命令行都算，同一个对话在两边各有一份时只算一次。只读本机数据，不碰 Google 登录。</li>
-<li>Antigravity 账号额度（默认关，在设置里打开）：需要 `agy` 命令行 1.5.22 或更新版本，并已登录。</li>
-<li>Antigravity 的会话用它自己起的标题；在 Antigravity 里改名，这里跟着变。</li>
-</ul>
-<p><b>变更</b></p>
-<ul>
-<li><b>缓存命中率改成「缓存读 ÷ 全部输入」</b>，所有工具统一，主列表和详情页一致。以前把输出也算进分母，回答越长命中率越低，和 dsh 等工具自己显示的对不上。原有工具的数字一般会高不到 1 个百分点；token 总数和金额不变。</li>
-<li>主列表悬停命中率时，把「非缓存」拆成「其他输入」和「输出」。</li>
-</ul>
-<p><b>修复</b></p>
-<ul>
-<li>详情页「按会话」的短 ID 改取后 8 位，不再出现好几个会话短 ID 一样（以前 dsh 几乎全一样，Codex 也有重复）；鼠标停在上面能看到完整 ID。</li>
-<li>用到的模型没有价目时，总额和「按会话」写「无价目」，不再写「$0」；只有一部分没有价目时写「≥」并注明。</li>
+<li><b>支持 Pi（Pi Coding Agent）</b>。自动读取本机会话，按模型和会话查看 token 用量、缓存命中率、花费和输出速度。</li>
+<li>从已有会话复制或分叉时，只统计新增消耗。工具调用和生成摘要的用量单独列在「工具与摘要」中。</li>
+<li>优先显示 Pi 记录的金额。缺少金额时按模型单价估算，查不到单价时标注「无价目」。</li>
 </ul>
 <hr>
 <p class="full-log"><a href="https://usagebar.cn/changelog.html">查看完整更新历史 →</a></p>
             ]]></description>
-            <title>0.3.51</title>
-            <pubDate>Wed, 23 Dec 2026 23:54:55 +0800</pubDate>
-            <sparkle:version>0.3.51</sparkle:version>
-            <sparkle:shortVersionString>0.3.51</sparkle:shortVersionString>
+            <title>0.3.52</title>
+            <pubDate>Thu, 24 Dec 2026 12:34:53 +0800</pubDate>
+            <sparkle:version>0.3.52</sparkle:version>
+            <sparkle:shortVersionString>0.3.52</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://usagebar.cn/dl/v0.3.51/usageBar.zip" length="3521780" type="application/octet-stream" sparkle:edSignature="nt3+jPITxtWQanL4jjuvPbNyhzyDjN95Blbag5FrAYi2loeJHOra5jYmCRbI6VLQweXKSxFH1dMGof4Mi/LVDg=="/>
+            <enclosure url="https://usagebar.cn/dl/v0.3.52/usageBar.zip" length="3559003" type="application/octet-stream" sparkle:edSignature="145njTghcKc+vCuieEev/CiD8SqcfDVebDtGgE2vDqND6FsgVWzTk6/Wco1EaPUazQLbKL03akLyBsfbFpFeDg=="/>
         </item>
     </channel>
 </rss>
