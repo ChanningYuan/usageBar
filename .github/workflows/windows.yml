@@ -1,0 +1,38 @@
+name: Windows preview
+on:
+  push:
+    branches: [feat/windows-local-usage]
+    paths: ['app/Windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build and verify Windows x64
+        shell: pwsh
+        run: |
+          dotnet publish app/Windows -c Release -r win-x64 -o out/x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $process = Start-Process -FilePath ./out/x64/usageBar.exe -ArgumentList '--verify' -PassThru -Wait
+          Get-Content checks.txt
+          if ($process.ExitCode) { exit $process.ExitCode }
+      - name: Build Windows on Arm
+        run: dotnet publish app/Windows -c Release -r win-arm64 -o out/arm64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: usageBar-Windows-preview
+          retention-days: 5
+          if-no-files-found: error
+          path: |
+            out/*/usageBar.exe
+            preview.png
+            checks.txt

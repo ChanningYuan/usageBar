@@ -28,3 +28,12 @@ app/xcuserdata/
 
 # 指向知识库文档（个人规划/调研/内部changelog），不进 git
 _notes
+
+# Windows build products and the single public CI workflow
+app/Windows/bin/
+app/Windows/obj/
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/windows.yml
