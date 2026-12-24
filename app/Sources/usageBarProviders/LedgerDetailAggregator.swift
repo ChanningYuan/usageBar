@@ -38,6 +38,7 @@ public enum LedgerDetailAggregator {
 
         var hero = TokenBreakdown()
         var heroCost = 0.0
+        var piDollars = providerId == "pi" ? DollarBreakdown() : nil
         // 查不到价目的 token：金额里没有它们，界面据此写「无价目」而不是「$0」（v0.3.51）
         var unpriced = 0
         var sourceUnpriced: [ClaudeSource: Int] = [:]
@@ -46,6 +47,7 @@ public enum LedgerDetailAggregator {
         var sourceCost: [ClaudeSource: Double] = [:]
         var byModel: [String: TokenBreakdown] = [:]
         var modelCost: [String: Double] = [:]
+        var modelUnpriced: [String: Int] = [:]
         // 速度两列分别相加再相除（v0.3.47）；没有一条带耗时的明细的模型不入表 → 那一格留空
         var modelTiming: [String: GenerationTiming] = [:]
         var bySession: [String: TokenBreakdown] = [:]
@@ -56,16 +58,21 @@ public enum LedgerDetailAggregator {
 
         for d in details where d.provider == providerId && inWindow(d.date) {
             let tb = d.tokens
-            // 金额三档：① 数据自带（WorkBuddy 信用点 / 千问办公积分）直接用；
-            // ② 模型名查得到价 → 按价目表算等效美元；③ 打码模型名 → 无价目，恒 0。
-            let c = d.nativeCost ?? (costUnavailable ? 0 : UnifiedPricing.cost(tb, modelId: d.model))
-
-            // 真免费的模型不存在：有用量、算出来是 0，就是没有价目（同 `UnifiedPricing.hasNoPricing` 的判断）
+            // Pi 可以自定价格，服务商也可以直接报告实付金额。总额和分项必须来自同一份价格。
+            let estimated = d.nativeCost == nil && !costUnavailable
+                ? UnifiedPricing.breakdown(tb, modelId: d.model) : nil
+            let c = d.nativeCost ?? estimated?.total ?? 0
             let missing = d.nativeCost == nil && c == 0 ? tb.total : 0
+            if let parts = d.nativeDollars ?? estimated, missing == 0 {
+                piDollars?.add(parts)
+            } else {
+                piDollars = nil
+            }
 
             hero.add(tb); heroCost += c; unpriced += missing
             byModel[d.model, default: TokenBreakdown()].add(tb)
             modelCost[d.model, default: 0] += c
+            modelUnpriced[d.model, default: 0] += missing
             if let t = d.timing { modelTiming[d.model, default: GenerationTiming()].add(t) }
 
             if let raw = d.source, let src = ClaudeSource(rawValue: raw) {
@@ -97,7 +104,8 @@ public enum LedgerDetailAggregator {
         // 只按 token 排就是字典的随机序，每次进详情页顺序都不一样
         let models = byModel.map { (mid, tb) in
             ModelDetailRecord(modelId: mid, tokens: tb, cost: modelCost[mid] ?? 0,
-                              timing: modelTiming[mid].flatMap { $0.millis > 0 ? $0 : nil })
+                              timing: modelTiming[mid].flatMap { $0.millis > 0 ? $0 : nil },
+                              unpricedTokens: modelUnpriced[mid] ?? 0)
         }.sorted { ($0.tokens.total, $0.cost) > ($1.tokens.total, $1.cost) }
 
         let shortIDs = SessionShortID.make(all: bySession.keys)
@@ -112,6 +120,7 @@ public enum LedgerDetailAggregator {
 
         return ProviderDetail(providerId: providerId, windowId: window.id,
                               tokens: hero, cost: heroCost, sources: sources,
-                              models: models, sessions: sessions, unpricedTokens: unpriced)
+                              models: models, sessions: sessions, unpricedTokens: unpriced,
+                              dollarBreakdown: piDollars)
     }
 }

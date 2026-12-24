@@ -100,11 +100,15 @@ public enum UnifiedPricing {
 
     /// 等效 API 花费（美元）。output 需已含 reasoning（app 统一口径：reasoning ⊂ output）。
     public static func cost(_ t: TokenBreakdown, modelId: String, provider: String? = nil) -> Double {
-        Double(t.input) * inputRate(for: modelId, provider: provider)
-            + Double(t.output) * outputRate(for: modelId, provider: provider)
-            + Double(t.cacheRead) * cacheReadRate(for: modelId, provider: provider)
-            + Double(t.cacheCreate5m) * cacheWrite5mRate(for: modelId, provider: provider)
-            + Double(t.cacheCreate1h) * cacheWrite1hRate(for: modelId, provider: provider)
+        breakdown(t, modelId: modelId, provider: provider).total
+    }
+
+    public static func breakdown(_ t: TokenBreakdown, modelId: String, provider: String? = nil) -> DollarBreakdown {
+        DollarBreakdown(input: Double(t.input) * inputRate(for: modelId, provider: provider),
+                        output: Double(t.output) * outputRate(for: modelId, provider: provider),
+                        cacheRead: Double(t.cacheRead) * cacheReadRate(for: modelId, provider: provider),
+                        cacheWrite: Double(t.cacheCreate5m) * cacheWrite5mRate(for: modelId, provider: provider)
+                                  + Double(t.cacheCreate1h) * cacheWrite1hRate(for: modelId, provider: provider))
     }
 
     /// 该模型是否完全无价可依（别名/归一化后远程表仍没有，**或命中了但单价全 0**）→ UI「无价目」反馈引导用。

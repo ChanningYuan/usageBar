@@ -41,6 +41,7 @@ enum ProviderMetaLookup {
         "workbuddy": .init(id: "workbuddy", displayName: "WorkBuddy", brandColor: "#5B5BD6"),
         "opencode": .init(id: "opencode", displayName: "OpenCode", brandColor: "#F59E0B"),
         "dsh": .init(id: "dsh", displayName: "DeepSeek Harness", brandColor: "#4D6BFE"),
+        "pi": .init(id: "pi", displayName: "Pi", brandColor: "#7862D4"),
         "antigravity": .init(id: "antigravity", displayName: "Antigravity", brandColor: "#3186FF"),
     ]
 
@@ -212,6 +213,8 @@ struct ProviderIcon: View {
                 }
             case "dsh":
                 roundedBoxWithBundleImage(bg: "#4D6BFE", name: "dsh", ext: "svg")
+            case "pi":
+                roundedBoxWithBundleImage(bg: "#18181B", name: "pi", ext: "svg")
             case "antigravity":
                 // 反重力:官方图标(方形深色底,自己裁圆角)
                 if let img = BundleIconLoader.load(name: "antigravity", ext: "png") {

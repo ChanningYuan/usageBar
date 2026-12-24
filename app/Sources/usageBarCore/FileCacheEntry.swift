@@ -123,6 +123,30 @@ public struct FileDailyRecord: Codable, Sendable, Equatable {
     }
 }
 
+/// 日志里实际提供的美元分项。仅在分项齐全且与总额一致时使用，不能用目录价拆分实付金额。
+public struct DollarBreakdown: Sendable, Equatable, Codable {
+    public var input: Double
+    public var output: Double
+    public var cacheRead: Double
+    public var cacheWrite: Double
+
+    public init(input: Double = 0, output: Double = 0, cacheRead: Double = 0, cacheWrite: Double = 0) {
+        self.input = input
+        self.output = output
+        self.cacheRead = cacheRead
+        self.cacheWrite = cacheWrite
+    }
+
+    public var total: Double { input + output + cacheRead + cacheWrite }
+
+    public mutating func add(_ other: DollarBreakdown) {
+        input += other.input
+        output += other.output
+        cacheRead += other.cacheRead
+        cacheWrite += other.cacheWrite
+    }
+}
+
 /// 明细账本的一条：某 provider 在某天、某会话、某模型上的 5 列 token 拆分。
 ///
 /// ## 为什么要存这个（v0.3.33 的根因改动）
@@ -166,13 +190,14 @@ public struct FileDetailRecord: Codable, Sendable, Equatable {
     /// Claude Code 专属：这条属于官方直连还是中转代理（`ClaudeSource.rawValue`）。
     /// 其它 provider 为 nil。
     public let source: String?
-    /// **数据自带的金额**（WorkBuddy 的信用点 / 千问办公的积分）。
+    /// **数据自带的金额**（WorkBuddy 的信用点 / 千问办公的积分 / Pi 记录的美元）。
     ///
-    /// 为什么必须存：这两家的金额来自日志/账单原文，**不是**按模型名查价目表算出来的
-    /// （它们的模型名还被厂商打码，根本查不到）。不存下来，源日志一没金额就永久丢失。
+    /// 为什么必须存：金额来自日志/账单原文，**不是**按模型名查价目表算出来的
+    /// （Pi 支持自定义单价和服务商返回的实付金额）。不存下来，源日志一没金额就永久丢失。
     /// 其余 provider 为 nil —— 它们的等效美元由 `UnifiedPricing` 按模型名实时算，存了反而会
     /// 在价目表更新后变成陈旧值。
     public let nativeCost: Double?
+    public let nativeDollars: DollarBreakdown?
     /// 输出速度的两个可相加分量（v0.3.47）：**有计时**的回复一共输出了多少 token、一共花了多少毫秒。
     /// 详情页按周期 × 模型把两列分别相加再相除，得到「平均每秒输出的 token 数」。
     ///
@@ -189,7 +214,7 @@ public struct FileDetailRecord: Codable, Sendable, Equatable {
     public init(provider: String, date: String, sessionId: String, title: String,
                 model: String, lastActivity: Date, tokens: TokenBreakdown,
                 source: String? = nil, nativeCost: Double? = nil,
-                timing: GenerationTiming? = nil) {
+                timing: GenerationTiming? = nil, nativeDollars: DollarBreakdown? = nil) {
         self.provider = provider
         self.date = date
         self.sessionId = sessionId
@@ -204,6 +229,7 @@ public struct FileDetailRecord: Codable, Sendable, Equatable {
         self.reasoning = tokens.reasoning
         self.source = source
         self.nativeCost = nativeCost
+        self.nativeDollars = nativeDollars
         self.timedOutput = timing?.output
         self.timedMillis = timing?.millis
     }
@@ -212,7 +238,7 @@ public struct FileDetailRecord: Codable, Sendable, Equatable {
     public func retitled(_ newTitle: String) -> FileDetailRecord {
         FileDetailRecord(provider: provider, date: date, sessionId: sessionId, title: newTitle, model: model,
                          lastActivity: lastActivity, tokens: tokens, source: source, nativeCost: nativeCost,
-                         timing: timing)
+                         timing: timing, nativeDollars: nativeDollars)
     }
 
     /// 输出速度分量；旧版本解析的条目为 nil（见 `timedOutput` 的说明）。

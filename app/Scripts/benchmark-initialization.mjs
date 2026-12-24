@@ -43,13 +43,13 @@ fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
 const key = crypto.randomBytes(32);
 const digest = value => crypto.createHmac('sha256', key).update(JSON.stringify(value)).digest('hex');
 
-// Exact source roots used by the ten registered local providers; never crawl the entire home.
+// Allowlisted source roots for the before/after comparison; never crawl the entire home.
 // This observes file metadata only. A stable fingerprint is NOT a substitute for immutable inputs.
 const sourceRoots = [
   '.claude/projects', 'Library/Application Support/Claude/local-agent-mode-sessions',
   '.qoder/projects', '.qoder/logs/sessions', '.qwenworkcn/logs/sessions', '.qwenworkcn/projects',
   '.codex/sessions', '.codex/archived_sessions', '.codex/session_index.jsonl',
-  '.workbuddy/projects', '.local/share/opencode',
+  '.workbuddy/projects', '.local/share/opencode', '.pi/agent/sessions',
   'Library/Application Support/Qoder/SharedClientCache/cache/db',
   'Library/Application Support/QwenWorkCN/data/agents.db',
   'Library/Application Support/QwenWorkCN/data/agents.db-wal',
@@ -338,7 +338,7 @@ function runOne(project, scratch, testRoot, phase, sample, version) {
     child.on('close', code => {
       if (code !== 0 || !report || sawInvalidReport) {
         reject(new Error(`Benchmark did not produce a valid report (exit ${code}); build and diagnose separately.`));
-      } else if (report.providers.length !== 10 || !report.networkDisabled) {
+      } else if (report.providers.length !== (version === 'before' ? 10 : 12) || !report.networkDisabled) {
         reject(new Error('Benchmark violated provider-count or network-isolation requirements.'));
       } else if (report.scanContextEnabled !== (version === 'after')) {
         reject(new Error('Benchmark build has the wrong scan context mode; rebuild the correct before/after target.'));
@@ -387,7 +387,9 @@ try {
     const stableInputs = [before, after].every(r => r.sourceMetadataStable && r.sourceMetadataCoverageComplete)
       && before.inputBeforeHash === after.inputBeforeHash;
     report.comparisons.push({ sample, phase, sourceMetadataComparable: stableInputs,
-      providers: before.providers.map(b => {
+      addedProviders: after.providers.filter(a => !before.providers.some(b => b.provider === a.provider)).map(a => a.provider),
+      removedProviders: before.providers.filter(b => !after.providers.some(a => a.provider === b.provider)).map(b => b.provider),
+      providers: before.providers.filter(b => after.providers.some(a => a.provider === b.provider)).map(b => {
         const a = after.providers.find(p => p.provider === b.provider);
         return { provider: b.provider, entryHashEqual: b.entryHash === a.entryHash,
           dailyHashEqual: b.dailyHash === a.dailyHash, detailHashEqual: b.detailHash === a.detailHash,

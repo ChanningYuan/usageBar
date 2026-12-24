@@ -1,6 +1,6 @@
 # usageBar
 
-> macOS 菜单栏工具，聚合显示 11 个 AI 编程工具（Claude Code / Cowork / Codex / Qoder / 千问办公 / 豆包工作 / Antigravity 等）的 token 用量与账号额度，全本地直读、零配置。
+> macOS 菜单栏工具，聚合显示 12 个 AI 工具（Claude Code / Cowork / Codex / Qoder / 千问办公 / 豆包工作 / Antigravity / Pi 等）的 token 用量与账号额度。用量直接读取本地记录，无需手动导入。
 
 **Swift 6 · macOS 14+ · Apple Silicon**
 
@@ -13,7 +13,7 @@
 <table>
 <tr>
 <td width="50%" valign="top">
-<img src="assets/screenshot.png" alt="usageBar 今日面板，展示 11 个工具的用量与账号额度（演示数据）" width="100%">
+<img src="assets/screenshot.png" alt="usageBar 今日面板，展示包括 Pi 在内的 12 个工具的用量与账号额度（演示数据）" width="100%">
 <sub><b>菜单栏一览</b> — 查看今日合计、各工具用量及账号额度（演示数据）</sub>
 </td>
 <td width="50%" valign="top">
@@ -38,6 +38,7 @@
 | OpenCode | `$XDG_DATA_HOME/opencode/opencode.db`（默认 `~/.local/share/opencode/`） | SQLite（WAL 模式）直读 |
 | DeepSeek Harness（dsh） | `$DSH_HOME/sessions/**/session*.jsonl[.zstd]`（默认 `~/.dsh/`） | zstd 压缩日志直读；同一会话新旧几代文件只算最新一代，分叉会话抄来的历史不重复计 |
 | Antigravity（反重力） | `~/.gemini/antigravity*/conversations/*.db` | 桌面版与 `agy` 命令行；SQLite 直读，不碰 Google 登录。额度可选：运行官方命令 `agy usage --json`（agy ≥ 1.5.22） |
+| [Pi](https://docs.earendil.com/pi/latest/session-format) | `~/.pi/agent/sessions/**/*.jsonl` | 按模型、会话查看用量、缓存命中率、花费和输出速度。复制会话只计新增消耗。工具调用和生成摘要的用量单列。优先使用 Pi 记录的金额，缺失时按模型价目估算。 |
 
 > Qoder CLI / 千问办公默认把 token 真值关闭。usageBar 会在检测到本地会话后提示一键设置 `QODER_EXPOSE_TOKEN_USAGE=1`（Qoder）与 `QODERCN_EXPOSE_TOKEN_USAGE=1`（千问办公）；只对开启后的新请求生效，千问办公需重启。
 >

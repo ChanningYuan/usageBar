@@ -41,7 +41,10 @@ function fixture(linkRelative) {
   fs.writeFileSync(path.join(bin, 'swift'), `#!${process.execPath}
 const phase = process.env.USAGEBAR_BENCHMARK_PHASE;
 const sample = Number(process.env.USAGEBAR_BENCHMARK_SAMPLE);
-const providers = Array.from({length:10}, (_, i) => ({provider:'synthetic-'+i, entryHash:'same', dailyHash:'same', detailHash:'same', seconds:0, result:'success'}));
+const ids = Array.from({length:9}, (_, i) => 'synthetic-'+i);
+if (process.cwd().endsWith('/after')) ids.push('dsh','antigravity','pi');
+else ids.push('cursor');
+const providers = ids.map(provider => ({provider, entryHash:'same', dailyHash:'same', detailHash:'same', seconds:0, result:'success'}));
 if (process.env.USAGEBAR_EXPECT_SYNTHETIC_SQLITE_ROWS) {
   const database = require('node:path').join(process.env.USAGEBAR_SOURCE_HOME, process.env.USAGEBAR_SYNTHETIC_DATABASE);
   const count = require('node:child_process').execFileSync('/usr/bin/sqlite3', ['-readonly', database, 'SELECT count(*) FROM probe;'], {encoding:'utf8'}).trim();
@@ -164,6 +167,23 @@ test('snapshot excludes and counts an irrelevant Cowork link without following i
   assert.ok(report.comparisons.every(row => row.sourceMetadataComparable));
   assert.equal(fs.readFileSync(path.join(f.outside, 'credentials.jsonl'), 'utf8'), 'synthetic-do-not-read\n');
   assert.deepEqual(fs.readdirSync(f.workspace), ['benchmark-report.json']);
+});
+
+test('Pi sessions count as logs and added tools are not compared against a removed tool', () => {
+  const f = fixture();
+  const agent = path.join(f.sourceHome, '.pi/agent');
+  fs.mkdirSync(path.join(agent, 'sessions'), {recursive:true});
+  fs.writeFileSync(path.join(agent, 'sessions', 'example.jsonl'), '{}');
+  fs.writeFileSync(path.join(agent, 'auth.jsonl'), 'outside the session tree');
+  const result = run(f);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(fs.readFileSync(path.join(f.workspace, 'benchmark-report.json'), 'utf8'));
+  assert.equal(report.snapshot.logFileCount, 1);
+  for (const comparison of report.comparisons) {
+    assert.deepEqual(comparison.addedProviders, ['dsh', 'antigravity', 'pi']);
+    assert.deepEqual(comparison.removedProviders, ['cursor']);
+    assert.equal(comparison.providers.length, 9);
+  }
 });
 
 test('live metadata counts the same excluded link without reducing source coverage', () => {

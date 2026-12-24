@@ -707,14 +707,14 @@ struct ProviderDetailView: View {
         case .tile(let kind):
             MetricTile(
                 icon: kind.icon, label: kind.tileLabel,
-                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind.cost(d.models), kind.value(d.tokens)),
+                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind, in: d),
                 accent: accent, accentBg: accentBg, pal: pal)
         case .parent(let kind, let child):
             ParentTile(
                 icon: kind.icon, label: kind.tileLabel,
-                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind.cost(d.models), kind.value(d.tokens)),
+                value: fmtTok(kind.value(d.tokens)), cost: metricCost(kind, in: d),
                 childLabel: child.childLabel,
-                childValue: fmtTok(child.value(d.tokens)), childCost: metricCost(child.cost(d.models), child.value(d.tokens)),
+                childValue: fmtTok(child.value(d.tokens)), childCost: metricCost(child, in: d),
                 accent: accent, accentBg: accentBg, pal: pal)
         }
     }
@@ -806,7 +806,9 @@ struct ProviderDetailView: View {
 
     private func modelsSection(_ d: ProviderDetail) -> some View {
         // v0.3.23：与「按会话」一样默认只显示前 3 个（Claude Code 累计有 7 个模型，全铺开撑爆页面）
-        collapsibleSection(title: "按模型", unit: "个模型",
+        let hasAuxiliary = providerId == "pi" && d.models.contains { $0.modelId == PiProvider.auxiliaryGroup }
+        return collapsibleSection(title: hasAuxiliary ? "按模型和用途" : "按模型",
+                           unit: hasAuxiliary ? "项" : "个模型",
                            items: d.models, expanded: $showAllModels,
                            trailing: { EmptyView() }) { m in
             modelRow(m, showSpeed: spec.hasSpeed)
@@ -828,6 +830,8 @@ struct ProviderDetailView: View {
             if spec.hasTokens { hitPill(m.hitRate) } else { noTokenPill }
             if spec.costUnit == .recordedCredits {
                 recordedCreditLabel(m.credits)
+            } else if providerId == "pi", m.unpricedTokens < m.tokens.total || m.modelId == PiProvider.auxiliaryGroup {
+                rowCost(fmtCost(m.cost), size: 11, tokens: m.tokens, unpriced: m.unpricedTokens)
             } else if spec.costUnit != .creditsTotalOnly,
                m.cost == 0, m.tokens.total > 0,
                spec.costUnit == .equivalentUSD || UnifiedPricing.hasNoPricing(for: m.modelId) {
@@ -1090,7 +1094,19 @@ struct ProviderDetailView: View {
     /// credit 是整条消息的一个标量，**拆不到「净输入/输出/缓存读/缓存写」四列**
     /// （等效美元能拆，是因为每列各有单价）。硬按四列摊会是编造。
     /// 有用量、金额却是 0 = 用到的模型都没有价目，同样写 `—`，不写「$0」。
-    private func metricCost(_ c: Double, _ tokens: Int) -> String {
+    private func metricCost(_ kind: MetricKind, in detail: ProviderDetail) -> String {
+        if detail.providerId == "pi" {
+            guard let parts = detail.dollarBreakdown else { return "—" }
+            switch kind {
+            case .input: return fmtCost(parts.input)
+            case .inputWithCache: return fmtCost(parts.input + parts.cacheRead)
+            case .output: return fmtCost(parts.output)
+            case .cacheRead: return fmtCost(parts.cacheRead)
+            case .cacheCreate: return fmtCost(parts.cacheWrite)
+            case .reasoning: return "—" // 已含在输出里，Pi 没给单独的金额
+            }
+        }
+        let c = kind.cost(detail.models), tokens = kind.value(detail.tokens)
         if spec.costUnit == .equivalentUSD, c == 0, tokens > 0 { return "—" }
         switch spec.costUnit {
         case .credits, .creditsTotalOnly, .recordedCredits, .itemizedCredits: return "—"

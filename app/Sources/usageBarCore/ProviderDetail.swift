@@ -136,6 +136,7 @@ public struct ModelDetailRecord: Sendable, Equatable, Identifiable {
     public let cost: Double
     public let credits: CreditUsage?
     public let displayName: String?
+    public let unpricedTokens: Int
     /// 该模型在窗口内有计时回复的输出 token / 耗时合计（v0.3.47，「按模型」速度列）。
     /// nil = 一条带耗时的回复都没有（旧记录 / 不支持的来源），那一格留空。
     public let timing: GenerationTiming?
@@ -147,7 +148,8 @@ public struct ModelDetailRecord: Sendable, Equatable, Identifiable {
 
     public init(modelId: String, tokens: TokenBreakdown, cost: Double,
                 credits: CreditUsage? = nil, displayName: String? = nil,
-                timing: GenerationTiming? = nil) {
+                timing: GenerationTiming? = nil, unpricedTokens: Int = 0) {
+        self.unpricedTokens = unpricedTokens
         self.modelId = modelId
         self.tokens = tokens
         self.cost = cost
@@ -191,6 +193,8 @@ public struct ProviderDetail: Sendable, Equatable {
     /// 金额最后一次成功同步的时刻（千问办公积分）。`costAvailable == false` 而它非空 = 显示的是缓存，
     /// UI 要标「截至 HH:mm」而不是当实时数（2026-09-12 用户拍板 1a）。
     public let costSyncedAt: Date?
+    /// Pi 的美元分项。实付和分项不一致或分项不全时不做摊分。
+    public let dollarBreakdown: DollarBreakdown?
     /// 分来源（固定顺序：官方直连 → 中转/代理；无流量来源不输出）
     public let sources: [SourceDetailRecord]
     /// 分模型（token 降序），已过滤 `<synthetic>`
@@ -210,7 +214,9 @@ public struct ProviderDetail: Sendable, Equatable {
                 cost: Double, costAvailable: Bool = true, costSyncedAt: Date? = nil,
                 sources: [SourceDetailRecord] = [],
                 models: [ModelDetailRecord], sessions: [SessionDetailRecord],
-                credits: CreditUsage? = nil, unpricedTokens: Int = 0) {
+                credits: CreditUsage? = nil, unpricedTokens: Int = 0,
+                dollarBreakdown: DollarBreakdown? = nil) {
+        self.dollarBreakdown = dollarBreakdown
         self.unpricedTokens = unpricedTokens
         self.providerId = providerId
         self.windowId = windowId

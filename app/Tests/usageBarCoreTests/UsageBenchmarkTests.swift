@@ -84,7 +84,12 @@ final class UsageBenchmarkTests: XCTestCase {
         _ = await FileMtimeCache.shared.loadFromDisk()
         UsageBarProviders.registerAll()
         let providers = ProviderRegistry.all
-        XCTAssertEqual(providers.count, 10, "Review the benchmark when the supported-tool set changes.")
+        #if USAGEBAR_BASELINE_BENCHMARK
+        XCTAssertEqual(providers.count, 10, "The pinned baseline predates the new tools.")
+        #else
+        XCTAssertEqual(Set(providers.map(\.id)), ["claude-code", "cowork", "qoder-cli", "qoder-ide",
+            "qwen-work", "doubao-work", "codex", "workbuddy", "opencode", "dsh", "antigravity", "pi"])
+        #endif
         XCTAssertEqual(Set(providers.map(\.id)).count, providers.count)
         let start = ProcessInfo.processInfo.systemUptime
         var readings: [ReadResult] = []

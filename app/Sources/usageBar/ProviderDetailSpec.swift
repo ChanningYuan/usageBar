@@ -162,6 +162,7 @@ enum DetailScannerKind {
     case openCode
     case dsh
     case antigravity
+    case pi
     case workBuddy
     case qoderIde
     case qwenWork
@@ -317,6 +318,14 @@ enum ProviderDetailRegistry {
             costUnit: .equivalentUSD,
             accentDark: "#7B93FF", accentLight: "#3D55D9",
             scanner: .dsh),
+
+        "pi": ProviderDetailSpec(
+            metricRows: [[.tile(.input), .parent(.output, child: .reasoning)],
+                         [.tile(.cacheRead), .tile(.cacheCreate)]],
+            hasSources: false, hasSessions: true, hasQuotaModule: false,
+            costUnit: .equivalentUSD,
+            accentDark: "#BCA9FF", accentLight: "#6246BC",
+            scanner: .pi),
 
         // 对话库只记每次调用的时间点、不记耗时 → 没有速度列
         "antigravity": ProviderDetailSpec(
