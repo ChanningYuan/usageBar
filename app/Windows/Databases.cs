@@ -46,7 +46,7 @@ internal static class Databases
         {
             var tables = new HashSet<string>();
             cmd.CommandText = "SELECT name FROM sqlite_master WHERE type='table'";
-            using (var rows = cmd.ExecuteReader()) while (rows.Read()) tables.Add(rows.GetString(0));
+            using (var tableNames = cmd.ExecuteReader()) while (tableNames.Read()) tables.Add(tableNames.GetString(0));
             var byId = new Dictionary<string,DateTimeOffset>();
             var byIndex = new Dictionary<long,DateTimeOffset>();
             DateTimeOffset fallback = File.GetLastWriteTimeUtc(file.Path);
