@@ -152,7 +152,28 @@ internal static class Checks
             using var output = File.Open("preview.png",FileMode.CreateNew,FileAccess.Write);
             image.Save(output,ImageFormat.Png);
             Assert(image.GetPixel(32,90).ToArgb()!=Color.White.ToArgb(),"Windows dashboard render");
+            board.ActivateAt(new(280,28));
+            Assert(board.View.Days==7,"period control");
+            board.DrawToBitmap(image,board.ClientRectangle);
+            board.ActivateAt(new(145,165));
+            Assert(board.View.Provider=="Claude Code","open leading provider");
+            board.DrawToBitmap(image,board.ClientRectangle);
+            board.ActivateAt(new(131,162));
+            Assert(board.View.BySession,"session tab");
+            board.DrawToBitmap(image,board.ClientRectangle);
+            Assert(board.Back() && board.View.Provider==null && board.View.Days==7,"back retains period");
+            bool clicked = false;
+            board.RequestRefresh = () => clicked=true;
+            board.ActivateAt(new(400,562));
+            Assert(clicked,"manual refresh action");
         }
+        Assert(Get("Pi").Any(r => r.Model == "工具与摘要" && r.Usage.Total == 38),"Pi auxiliary usage");
+        Assert(Get("Pi").Any(r => r.Model == "pi-model" && r.Usage.Total == 38),"Pi response model");
+        Assert(Get("Codex").Any(r => r.Model == "gpt-test"),"turn context attribution");
+        Assert(Get("Codex").All(r => r.Usage.Cached <= r.Usage.Input),"cache clamped to input");
+        Assert(first.Rows.Period(today.AddDays(-31),0).Count()==0,"future records excluded");
+        Assert(first.Rows.All(r => r.Session.Length==32),"opaque session keys");
+        Assert(Get("Antigravity").SumUsage()==new Amount(100,25,27),"Antigravity thinking and cache components");
         var second = Refresh();
         Assert(second.Parsed==0 && second.Rows.SumUsage()==first.Rows.SumUsage(),"warm refresh without reparsing");
         Insert();
@@ -165,9 +186,28 @@ internal static class Checks
         Assert(Refresh().Rows.SumUsage()==more.Rows.SumUsage(),"moved archive");
         File.Delete(archive);
         Assert(Refresh().Rows.SumUsage()==more.Rows.SumUsage(),"history retained after deletion");
+        var original = File.ReadAllBytes(claude);
         File.AppendAllText(claude,"{");
+        using (File.Open(claude,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            var locked = Refresh();
+            Assert(locked.Errors.Contains("Claude Code") && locked.Rows.SumUsage()==more.Rows.SumUsage(),"locked source keeps last good total");
+        }
         var bad = Refresh();
         Assert(bad.Errors.SetEquals(["Claude Code"]) && bad.Rows.SumUsage()==more.Rows.SumUsage(),"incomplete record flagged");
+        File.WriteAllBytes(claude,original);
+        var recovered = Refresh();
+        Assert(recovered.Errors.Count == 0 && recovered.Rows.SumUsage()==more.Rows.SumUsage(),"recovery after interrupted write");
+        Write(".dsh/sessions/old/session.jsonl",new {type="session",version=1,seedLength=1},
+            new {type="assistant/message",seq=0,time=ms,data=new {turn=1,step=1,usage=new {inputTokens=999}}},
+            new {type="assistant/chunk",seq=1,time=ms,data=new {turn=2,step=0,chunk=new {type="usage",usage=new {inputTokens=5}}}},
+            new {type="assistant/attempt",seq=2,time=ms,data=new {turn=2,step=0,stream=new[] {
+                new {type="chunk",chunk=new {type="usage",usage=new {inputTokens=20,outputTokens=4}}}}}},
+            new {type="compaction/summary",seq=3,time=ms,data=new {usage=new {inputTokens=10}}});
+        Assert(Refresh().Rows.SumUsage().Total == more.Rows.SumUsage().Total+34,"legacy DSH, stream, summary");
+        Write(".codex/sessions/rollout-old.jsonl",new {type="event_msg",timestamp=iso,payload=new {
+            type="token_count",info=new {total_token_usage=new {total_tokens=30}}}});
+        Assert(Refresh().Rows.SumUsage().Total == more.Rows.SumUsage().Total+64,"legacy Codex totals");
         string ledger = Path.Combine(dir,"usage-v1.json");
         string text = File.ReadAllText(ledger);
         Assert(!text.Contains("DO-NOT-STORE") && !text.Contains("pi-msg") && !text.Contains(home),"no chat content or raw identifiers");

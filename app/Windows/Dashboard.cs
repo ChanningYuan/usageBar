@@ -20,6 +20,7 @@ internal sealed class Dashboard : Control
     int days = 1, page;
     public string Status = "准备读取…";
     public Action? RequestRefresh;
+    internal (int Days, string? Provider, bool BySession) View => (days,selected,sessions);
     public Dashboard()
     {
         DoubleBuffered = true;
@@ -59,7 +60,12 @@ internal sealed class Dashboard : Control
     protected override void OnMouseMove(MouseEventArgs e) => Cursor = Hit(e.Location) == null ? Cursors.Default : Cursors.Hand;
     protected override void OnMouseClick(MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left) { Hit(e.Location)?.Invoke(); Invalidate(); }
+        if (e.Button == MouseButtons.Left) ActivateAt(e.Location);
+    }
+    internal void ActivateAt(Point location)
+    {
+        Hit(location)?.Invoke();
+        Invalidate();
     }
 
     protected override void OnPaint(PaintEventArgs e)
