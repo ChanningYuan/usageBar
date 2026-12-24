@@ -427,7 +427,7 @@ struct ProviderDetailView: View {
             // 刷新时间居中 —— 与主列表 footer 保持一致（两侧 Spacer 夹住，位置对齐）
             Spacer()
             if let last = viewModel.lastRefreshAt {
-                Text("\(last, format: .relative(presentation: .named, unitsStyle: .wide)) 刷新")
+                LastRefreshLabel(last: last)
                     .font(.system(size: 10))
                     .foregroundStyle(pal.text3)
             }

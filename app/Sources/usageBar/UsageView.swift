@@ -775,7 +775,7 @@ struct UsageRootView: View {
             }
             .transition(.opacity)
         } else if let last = viewModel.lastRefreshAt {
-            Text("\(last, format: .relative(presentation: .named, unitsStyle: .wide)) 刷新")
+            LastRefreshLabel(last: last)
         } else {
             Text("尚未刷新")
         }

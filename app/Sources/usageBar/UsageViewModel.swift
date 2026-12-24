@@ -354,6 +354,12 @@ final class UsageViewModel: ObservableObject {
         }
         let round = readLifecycle.begin(trigger: trigger)
         defer {
+            // 底栏表示整轮刷新。打开面板时单独读取豆包工作，不能重置其他工具的时间。
+            // 若整轮结束时仍有单项在读，下方会提前返回，仍需记录本轮完成。
+            if providerID == nil {
+                lastRefreshAt = Date()
+                triggerJustRefreshedFlash()
+            }
             readLifecycle.record(.finished, round: round)
             for (provider, _) in runs where readRounds[provider.id] == round {
                 readRounds.removeValue(forKey: provider.id)
@@ -556,15 +562,12 @@ final class UsageViewModel: ObservableObject {
         if UsageRuntime.allowsNetwork {
             Task.detached(priority: .utility) { await RemotePricing.shared.refreshIfNeeded() }
         }
-        self.lastRefreshAt = Date()
         log("local done, total \(allStats.count) records")
 
         // 额度采集：跟随本次刷新（自动 10 分钟 / ⌘R 都会走到这），与 token 聚合并发、互不阻塞。
         if providerID == nil {
             Task { await RateLimitCoordinator.refreshEnabled(includingDoubao: false) }
         }
-        triggerJustRefreshedFlash()
-
     }
 
     private func updateReadActivity() {
