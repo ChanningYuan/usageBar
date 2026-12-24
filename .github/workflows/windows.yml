@@ -25,6 +25,15 @@ jobs:
           $process = Start-Process -FilePath ./out/x64/usageBar.exe -ArgumentList '--verify' -PassThru -Wait
           Get-Content checks.txt
           if ($process.ExitCode) { exit $process.ExitCode }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Windows-screens
+          retention-days: 5
+          if-no-files-found: error
+          path: |
+            preview.png
+            detail.png
+            checks.txt
       - name: Build Windows on Arm
         run: dotnet publish app/Windows -c Release -r win-arm64 -o out/arm64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -35,4 +44,5 @@ jobs:
           path: |
             out/*/usageBar.exe
             preview.png
+            detail.png
             checks.txt

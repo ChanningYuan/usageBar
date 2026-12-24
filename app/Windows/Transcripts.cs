@@ -65,7 +65,7 @@ internal sealed class Transcripts(Source file, string stamp)
     {
         long read = u.N("cache_read_input_tokens"), input = u.N("input_tokens");
         return new((includesRead ? Math.Max(input,read) : input + read) + u.N("cache_creation_input_tokens"),
-            u.N("output_tokens"), read);
+            u.N("output_tokens"), read,u.N("cache_creation_input_tokens"));
     }
 
     static Amount Vector(JsonElement v) =>
@@ -108,7 +108,7 @@ internal sealed class Transcripts(Source file, string stamp)
         var u = m.Get("usage");
         long read = u.N("cacheRead");
         Add(time, aux ? "工具与摘要" : m.Str("responseModel") ?? m.Str("model"),
-            new(u.N("input") + read + u.N("cacheWrite"), u.N("output"), read));
+            new(u.N("input") + read + u.N("cacheWrite"), u.N("output"), read,u.N("cacheWrite")));
     }
 
     void Dsh(JsonElement r, string? type)
@@ -140,7 +140,7 @@ internal sealed class Transcripts(Source file, string stamp)
         var src = d.Get("message").Get("source");
         var name = src.Get("replayState").Get("response").Str("responseModel") ?? src.Str("model") ?? d.Str("model") ?? model;
         long read = u.N("cacheReadTokens");
-        var a = new Amount(u.N("inputTokens") + u.N("cacheWriteTokens") + read, u.N("outputTokens"), read);
+        var a = new Amount(u.N("inputTokens") + u.N("cacheWriteTokens") + read, u.N("outputTokens"), read,u.N("cacheWriteTokens"));
         if (a.Total == 0) return;
         int before = calls.Count;
         Add(r.Time("time"),name,a);
@@ -154,7 +154,7 @@ internal sealed class Transcripts(Source file, string stamp)
         long read = r.N("cache_read_tokens"), think = r.N("thinking_output_tokens");
         long write = r.Get("cache_write_tokens").ValueKind == JsonValueKind.Number ? r.N("cache_write_tokens") : r.N("cache_creation_tokens");
         long output = r.N("response_output_tokens") > 0 ? think + r.N("response_output_tokens") : Math.Max(think,r.N("output_tokens"));
-        var a = new Amount(r.N("input_tokens") + read + write, output, read);
+        var a = new Amount(r.N("input_tokens") + read + write, output, read,write);
         if (a.Total == 0) return;
         string? req = null;
         if (r.Get("step_index").ValueKind == JsonValueKind.Number)

@@ -128,52 +128,29 @@ internal static class Checks
         List<Item> Get(string p,int days=1) => first.Rows.Period(today,days).Where(r=>r.Provider==p).ToList();
         Assert(Get("Codex").SumUsage().Total==90,"Codex snapshots, stale peak, restart, fork, child, compressed archive, import");
         Assert(Get("Codex").SumUsage().Cached==10,"Codex cache is a subset");
-        Assert(Get("Claude Code").SumUsage()==new Amount(130,20,40),"Claude streaming repeats and subagents");
+        Assert(Get("Claude Code").SumUsage()==new Amount(130,20,40,10),"Claude streaming repeats and subagents");
         Assert(Get("Claude Code",7).SumUsage().Total==225,"7 days inclusive");
         Assert(Get("Claude Code",30).SumUsage().Total==300,"30 days inclusive");
         Assert(Get("Claude Code",0).SumUsage().Total==375,"lifetime");
-        Assert(Get("Qoder CLI").SumUsage()==new Amount(95,15,42),"Qoder across two formats, persistent sessions only");
-        Assert(Get("Pi").SumUsage()==new Amount(56,20,10),"Pi fork, duplicate row and compaction");
-        Assert(Get("DeepSeek Harness").SumUsage()==new Amount(62,8,10),"DSH newest generation, inherited prefix, retry and repeated step");
+        Assert(Get("Qoder CLI").SumUsage()==new Amount(95,15,42,5),"Qoder across two formats, persistent sessions only");
+        Assert(Get("Pi").SumUsage()==new Amount(56,20,10,6),"Pi fork, duplicate row and compaction");
+        Assert(Get("DeepSeek Harness").SumUsage()==new Amount(62,8,10,2),"DSH newest generation, inherited prefix, retry and repeated step");
         Assert(Get("Antigravity").SumUsage().Total==125,"Antigravity step replacement and database priority");
-        Assert(Get("OpenCode").SumUsage()==new Amount(30,25,10),"OpenCode reasoning and cache");
+        Assert(Get("OpenCode").SumUsage()==new Amount(30,25,10,5),"OpenCode reasoning and cache");
         foreach (var p in Accounting.Providers)
         {
             var rows = Get(p,0);
             Assert(rows.SumUsage().Total == rows.GroupBy(r=>r.Session).Sum(g=>g.SumUsage().Total)
                 && rows.SumUsage().Total == rows.GroupBy(r=>r.Model).Sum(g=>g.SumUsage().Total),p+" detail sum");
         }
-        using (var board = new Dashboard())
-        using (var image = new Bitmap(board.Width,board.Height))
-        {
-            board.Set(first);
-            board.Status = "模拟数据  ·  仅用于界面验证";
-            board.DrawToBitmap(image,board.ClientRectangle);
-            using var output = File.Open("preview.png",FileMode.CreateNew,FileAccess.Write);
-            image.Save(output,ImageFormat.Png);
-            Assert(image.GetPixel(32,90).ToArgb()!=Color.White.ToArgb(),"Windows dashboard render");
-            board.ActivateAt(new(280,28));
-            Assert(board.View.Days==7,"period control");
-            board.DrawToBitmap(image,board.ClientRectangle);
-            board.ActivateAt(new(145,165));
-            Assert(board.View.Provider=="Claude Code","open leading provider");
-            board.DrawToBitmap(image,board.ClientRectangle);
-            board.ActivateAt(new(131,162));
-            Assert(board.View.BySession,"session tab");
-            board.DrawToBitmap(image,board.ClientRectangle);
-            Assert(board.Back() && board.View.Provider==null && board.View.Days==7,"back retains period");
-            bool clicked = false;
-            board.RequestRefresh = () => clicked=true;
-            board.ActivateAt(new(400,562));
-            Assert(clicked,"manual refresh action");
-        }
+        QuotaChecks.Verify(home,Assert);
         Assert(Get("Pi").Any(r => r.Model == "工具与摘要" && r.Usage.Total == 38),"Pi auxiliary usage");
         Assert(Get("Pi").Any(r => r.Model == "pi-model" && r.Usage.Total == 38),"Pi response model");
         Assert(Get("Codex").Any(r => r.Model == "gpt-test"),"turn context attribution");
         Assert(Get("Codex").All(r => r.Usage.Cached <= r.Usage.Input),"cache clamped to input");
         Assert(first.Rows.Period(today.AddDays(-31),0).Count()==0,"future records excluded");
         Assert(first.Rows.All(r => r.Session.Length==32),"opaque session keys");
-        Assert(Get("Antigravity").SumUsage()==new Amount(100,25,27),"Antigravity thinking and cache components");
+        Assert(Get("Antigravity").SumUsage()==new Amount(100,25,27,3),"Antigravity thinking and cache components");
         var second = Refresh();
         Assert(second.Parsed==0 && second.Rows.SumUsage()==first.Rows.SumUsage(),"warm refresh without reparsing");
         Insert();

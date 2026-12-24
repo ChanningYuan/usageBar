@@ -34,7 +34,7 @@ internal static class Databases
                     var u = m.Get("tokens");
                     var cache = u.Get("cache");
                     long read = cache.N("read");
-                    var a = new Amount(u.N("input") + read + cache.N("write"), u.N("output") + u.N("reasoning"), read);
+                    var a = new Amount(u.N("input") + read + cache.N("write"), u.N("output") + u.N("reasoning"), read, cache.N("write"));
                     if (a.Total > 0)
                         calls.Add(new(DateTimeOffset.FromUnixTimeMilliseconds(rows.GetInt64(1)),
                             Model(m.Str("modelID")), a, Session: Hash(rows.GetString(0))));
@@ -78,7 +78,7 @@ internal static class Databases
                     var u = chat.Child(4);
                     long thinking = u.N(9);
                     var a = new Amount(u.N(2) + u.N(4) + u.N(5),
-                        u.N(10) > 0 ? thinking + u.N(10) : Math.Max(thinking,u.N(3)), u.N(5));
+                        u.N(10) > 0 ? thinking + u.N(10) : Math.Max(thinking,u.N(3)), u.N(5),u.N(4));
                     if (a.Total == 0) continue;
                     long idx = rows.GetInt64(0);
                     var rid = u.Text(11);

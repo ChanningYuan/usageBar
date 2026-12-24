@@ -7,7 +7,7 @@
     <ApplicationIcon>usageBar.ico</ApplicationIcon>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.1.0-preview.1</Version>
+    <Version>0.1.0-preview.2</Version>
     <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <PublishSingleFile>true</PublishSingleFile>
@@ -17,6 +17,7 @@
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../Sources/usageBar/pricing-snapshot.json" LogicalName="pricing.json" />
     <EmbeddedResource Include="Icons/*.png" LogicalName="%(Filename).png" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />

@@ -6,13 +6,13 @@ using System.Text.Json.Serialization;
 
 namespace UsageBar;
 
-internal readonly record struct Amount(long Input, long Output, long Cached = 0)
+internal readonly record struct Amount(long Input, long Output, long Cached = 0, long Written = 0)
 {
     [JsonIgnore] public long Total => Input + Output;
     public Amount Max(Amount b) => new(Math.Max(Input,b.Input), Math.Max(Output,b.Output), Math.Max(Cached,b.Cached));
     public Amount Minus(Amount b) => new(Math.Max(0,Input-b.Input), Math.Max(0,Output-b.Output), Math.Max(0,Cached-b.Cached));
     public static Amount operator +(Amount a, Amount b) =>
-        new(a.Input + b.Input, a.Output + b.Output, a.Cached + b.Cached);
+        new(a.Input + b.Input, a.Output + b.Output, a.Cached + b.Cached,a.Written + b.Written);
 }
 
 internal record Call(DateTimeOffset Time, string Model, Amount Usage,
