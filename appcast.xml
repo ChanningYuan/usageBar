@@ -5,23 +5,22 @@
         <item>
             <description><![CDATA[
 <style>a{color:#8a8a8e;text-decoration:none}a:hover{text-decoration:underline}hr{border:none;border-top:1px solid rgba(128,128,128,.28);margin:16px 0 12px}.full-log{font-size:.92em}</style>
-<h3>usageBar 0.3.52</h3>
-<p><b>新增</b></p>
+<h3>usageBar 0.3.53</h3>
+<p><b>修复</b></p>
 <ul>
-<li><b>支持 Pi（Pi Coding Agent）</b>。自动读取本机会话，按模型和会话查看 token 用量、缓存命中率、花费和输出速度。</li>
-<li>从已有会话复制或分叉时，只统计新增消耗。工具调用和生成摘要的用量单独列在「工具与摘要」中。</li>
-<li>优先显示 Pi 记录的金额。缺少金额时按模型单价估算，查不到单价时标注「无价目」。</li>
+<li>主列表和详情页底部的刷新时间会随时间变化，不再一直显示「现在 刷新」。鼠标停在上面可以查看上次整体刷新的具体时间。</li>
+<li>打开面板时单独读取豆包工作额度，不再把其他工具的刷新时间也重置为刚刚。</li>
 </ul>
 <hr>
 <p class="full-log"><a href="https://usagebar.cn/changelog.html">查看完整更新历史 →</a></p>
             ]]></description>
-            <title>0.3.52</title>
-            <pubDate>Thu, 24 Dec 2026 12:34:53 +0800</pubDate>
-            <sparkle:version>0.3.52</sparkle:version>
-            <sparkle:shortVersionString>0.3.52</sparkle:shortVersionString>
+            <title>0.3.53</title>
+            <pubDate>Thu, 24 Dec 2026 17:20:56 +0800</pubDate>
+            <sparkle:version>0.3.53</sparkle:version>
+            <sparkle:shortVersionString>0.3.53</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://usagebar.cn/dl/v0.3.52/usageBar.zip" length="3559003" type="application/octet-stream" sparkle:edSignature="145njTghcKc+vCuieEev/CiD8SqcfDVebDtGgE2vDqND6FsgVWzTk6/Wco1EaPUazQLbKL03akLyBsfbFpFeDg=="/>
+            <enclosure url="https://usagebar.cn/dl/v0.3.53/usageBar.zip" length="3563454" type="application/octet-stream" sparkle:edSignature="bnmkPq9MouEOzZkwKzg6CpoSBJrAXn4FohaSPlhvB2qrxoDATt49PfDhb6GFEvaX7dB2nxtEa4p9CPcD09cMBg=="/>
         </item>
     </channel>
 </rss>
